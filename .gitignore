@@ -1,0 +1,34 @@
+# ===== 编译产物: 全都能重新生成 =====
+chassis/build/
+gimbal/build/
+*.o
+*.d
+*.lst
+*.elf
+*.hex
+*.bin
+*.map
+*.axf
+
+# ===== 本地工具链 / 虚拟环境 =====
+.tools/
+**/pyocd-venv/
+__pycache__/
+*.pyc
+
+# ===== 个人编辑器配置 =====
+.vscode/
+.settings/
+.idea/
+*.uvguix.*
+*.uvoptx
+*.jdebug.user
+JLinkLog.txt
+
+# ===== 文档里的大动图(一张 21MB) =====
+*.gif
+
+# ===== 系统垃圾 =====
+Thumbs.db
+desktop.ini
+.DS_Store
