@@ -214,3 +214,174 @@ float PowerAllocBufferBonus(float buffer_energy, float reserve, float horizon, f
 
     return bonus;
 }
+
+/* ====================================================================== */
+/*        能量环 + 错误状态机（移植自 ENTERPRIZE RM2024-PowerModule）        */
+/* ====================================================================== */
+
+/**
+ * @brief 能量环单路 PD 初始化
+ * @param set_point 能量目标(J)
+ */
+static void PowerEnergyPDInit(PowerEnergyPD_s *pd, float set_point, float kp, float kd)
+{
+    if (pd == NULL)
+        return;
+
+    pd->set_point = set_point;
+    pd->kp = kp;
+    pd->kd = kd;
+    pd->err = 0.0f;
+    pd->last_err = 0.0f;
+    pd->output = 0.0f;
+}
+
+/**
+ * @brief 能量环单路 PD 迭代（√E 域）
+ *
+ * @details
+ *   为什么开根号：能量与功率是积分关系，直接在 E 域做 P 控制时系统是平方型的，
+ *   增益随工作点漂移；换到 √E 域后响应近似线性，同一组 Kp/Kd 在全能量区间都稳。
+ *
+ *   e(t) = √E_set − √E_feedback
+ *   out  = Kp·e + Kd·de/dt
+ *   输出为正表示"应该削减的功率(W)"，由调用者做 referee_max_power − out。
+ */
+static float PowerEnergyPDUpdate(PowerEnergyPD_s *pd, float feedback, float dt)
+{
+    float e, out;
+
+    if (pd == NULL)
+        return 0.0f;
+
+    e = sqrtf(fmaxf(pd->set_point, 0.0f)) - sqrtf(fmaxf(feedback, 0.0f));
+
+    out = pd->kp * e;
+
+    if (pd->kd != 0.0f && dt > 1e-6f)
+        out += pd->kd * (e - pd->last_err) / dt;
+
+    pd->last_err = e;
+    pd->err = e;
+
+    if (out > PM_ENERGY_MAX_OUT)
+        out = PM_ENERGY_MAX_OUT;
+    else if (out < -PM_ENERGY_MAX_OUT)
+        out = -PM_ENERGY_MAX_OUT;
+
+    pd->output = out;
+    return out;
+}
+
+void PowerManagerStateInit(PowerManagerState_s *pm)
+{
+    if (pm == NULL)
+        return;
+
+    pm->referee_max_power = PM_CHASSIS_POWER_LIMIT_W;
+    pm->buffer_energy = 0.0f;
+    pm->measured_power = 0.0f;
+    /* 0 = 跟随裁判下发值；上层调用 SetPowerLimit() 才会改成固定/爆发模式 */
+    pm->user_max_power = 0.0f;
+
+    pm->base_max_power = PM_CHASSIS_POWER_LIMIT_W;
+    pm->full_max_power = PM_CHASSIS_POWER_LIMIT_W;
+    pm->max_power = PM_CHASSIS_POWER_LIMIT_W;
+
+    pm->referee_online = 0;
+    pm->cap_online = 0;
+    pm->error = PM_ERR_REFEREE_DISCONNECT | PM_ERR_CAP_DISCONNECT;
+
+    PowerEnergyPDInit(&pm->energy_base, PM_ENERGY_BASE_SET, PM_ENERGY_KP, PM_ENERGY_KD);
+    PowerEnergyPDInit(&pm->energy_full, PM_ENERGY_FULL_SET, PM_ENERGY_KP, PM_ENERGY_KD);
+}
+
+void PowerManagerStateSetUserLimit(PowerManagerState_s *pm, float power_w)
+{
+    if (pm == NULL)
+        return;
+
+    if (power_w < 0.0f)
+        power_w = 0.0f;
+
+    pm->user_max_power = power_w;
+}
+
+void PowerManagerStateUpdate(PowerManagerState_s *pm, uint8_t referee_online, float referee_limit,
+                             float buffer_j, float measured_w, uint8_t cap_online, float dt)
+{
+    float min_max, base, full, p;
+
+    if (pm == NULL)
+        return;
+
+    pm->referee_online = referee_online ? 1U : 0U;
+    pm->cap_online = cap_online ? 1U : 0U;
+
+    /* 裁判上限只在有效时刷新；断连时保留最后一次有效值（比直接用 0 安全） */
+    if (pm->referee_online && referee_limit > 1.0f)
+        pm->referee_max_power = referee_limit;
+
+    pm->buffer_energy = buffer_j;
+    pm->measured_power = measured_w;
+
+    /* ---- 错误标志 ---- */
+    pm->error = 0;
+    if (!pm->referee_online)
+        pm->error |= PM_ERR_REFEREE_DISCONNECT;
+    if (!pm->cap_online)
+        pm->error |= PM_ERR_CAP_DISCONNECT;
+
+    /* ---- 无任何有效能量反馈：关掉能量环，保守降额 ---- */
+    if (!pm->referee_online)
+    {
+        pm->base_max_power = pm->referee_max_power * PM_REFEREE_BOTH_GG_COE;
+        pm->full_max_power = pm->base_max_power;
+        pm->max_power = pm->base_max_power;
+
+        /* 清空能量环状态，避免恢复通讯时带着旧误差冲击 */
+        pm->energy_base.err = pm->energy_base.last_err = pm->energy_base.output = 0.0f;
+        pm->energy_full.err = pm->energy_full.last_err = pm->energy_full.output = 0.0f;
+
+        /* 用户设定的上限也不能突破保守值 */
+        if (pm->user_max_power > 0.0f && pm->max_power > pm->user_max_power)
+            pm->max_power = pm->user_max_power;
+
+        return;
+    }
+
+    /* ---- 能量环：双 PD 生成上限/下限 ---- */
+    min_max = pm->referee_max_power * PM_MIN_MAXPOWER_COEF;
+
+    base = pm->referee_max_power - PowerEnergyPDUpdate(&pm->energy_base, buffer_j, dt);
+    full = pm->referee_max_power - PowerEnergyPDUpdate(&pm->energy_full, buffer_j, dt);
+
+    if (base < min_max)
+        base = min_max;
+    if (full < min_max)
+        full = min_max;
+
+    /* 理论上 full ≤ base（full 路目标能量更高、更早开始削减）；
+     * 参数异常或数值抖动时兜底，避免夹取区间颠倒 */
+    if (full > base)
+    {
+        float t = full;
+        full = base;
+        base = t;
+    }
+
+    pm->base_max_power = base;
+    pm->full_max_power = full;
+
+    /* ---- 最终上限 = clamp(user, full, base) ----
+     * user = 0 表示"跟随裁判下发值"，这时直接把 user 取成 referee_max_power，
+     * 这样裁判升级/降级后底盘会自动跟上，不需要上层每拍改设定。 */
+    p = (pm->user_max_power > 0.0f) ? pm->user_max_power : pm->referee_max_power;
+
+    if (p < full)
+        p = full;
+    if (p > base)
+        p = base;
+
+    pm->max_power = p;
+}

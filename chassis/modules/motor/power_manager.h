@@ -187,4 +187,97 @@ float PowerAllocSteerBudget(float total_limit, float steer_power, float steer_ra
  */
 float PowerAllocBufferBonus(float buffer_energy, float reserve, float horizon, float max_bonus);
 
+/* ====================================================================== */
+/*        能量环 + 错误状态机（移植自 ENTERPRIZE RM2024-PowerModule）        */
+/* ====================================================================== */
+
+/* ---- 能量环参数 ---- */
+/** 能量环 P 增益(W/√J) */
+#define PM_ENERGY_KP                 50.0f
+/**
+ * @brief 能量环 D 增益(W·s/√J)
+ * @note  原工程默认 0.2，但他们的 README 也提到"D 项容易让能量环震荡"。
+ *        这里默认关掉，调稳之后再考虑打开。
+ */
+#define PM_ENERGY_KD                 0.0f
+/** 单路能量环输出限幅(W) */
+#define PM_ENERGY_MAX_OUT            300.0f
+/** full 路能量目标(J)：缓冲能量满值 */
+#define PM_ENERGY_FULL_SET           60.0f
+/** base 路能量目标(J)：让缓冲能量维持在该值附近 */
+#define PM_ENERGY_BASE_SET           50.0f
+
+/** 功率下限 = 裁判上限 × 该系数（防止能量环把车削到走不动） */
+#define PM_MIN_MAXPOWER_COEF         0.8f
+/** 电容与裁判全都断连时的保守系数 */
+#define PM_REFEREE_BOTH_GG_COE       0.85f
+
+/* ---- 错误标志（对应 ENTERPRIZE 的 Manager::ErrorFlags） ---- */
+#define PM_ERR_MOTOR_DISCONNECT      (1U << 0) /**< 有底盘电机掉线 */
+#define PM_ERR_REFEREE_DISCONNECT    (1U << 1) /**< 裁判系统断连 */
+#define PM_ERR_CAP_DISCONNECT        (1U << 2) /**< 超级电容断连/未装 */
+
+/** 能量环单路 PD（√E 域） */
+typedef struct
+{
+    float set_point; /**< 能量目标(J) */
+    float kp;        /**< P 增益 */
+    float kd;        /**< D 增益 */
+    float err;       /**< 本次误差 √set − √fb */
+    float last_err;  /**< 上次误差 */
+    float output;    /**< 本路输出(功率削减量 W) */
+} PowerEnergyPD_s;
+
+/** 能量环 + 功率上限状态机 */
+typedef struct
+{
+    float referee_max_power; /**< 裁判下发的上限(W)；断连时保留最后一次有效值 */
+    float buffer_energy;     /**< 缓冲能量反馈(J) */
+    float measured_power;    /**< 裁判测得的底盘实时功率(W)，仅观测用 */
+    float user_max_power;    /**< 用户/上层设定的上限(W)；0 = 跟随裁判下发值 */
+
+    float base_max_power; /**< base 路给出的上限(W) */
+    float full_max_power; /**< full 路给出的上限(W) */
+    float max_power;      /**< 本周期最终生效上限(W) */
+
+    uint8_t referee_online; /**< 裁判链路在线 */
+    uint8_t cap_online;     /**< 超级电容在线（本车未装，恒 0） */
+    uint8_t error;          /**< PM_ERR_* 位组合 */
+
+    PowerEnergyPD_s energy_base; /**< base 路 PD */
+    PowerEnergyPD_s energy_full; /**< full 路 PD */
+} PowerManagerState_s;
+
+/** 功率状态（观测用，对应 ENTERPRIZE 的 PowerStatus） */
+typedef struct
+{
+    float user_max_power;    /**< 用户设定上限(W) */
+    float max_power;         /**< 实际生效上限(W) */
+    float sum_cmd_power;     /**< 限幅前预测总功率(W) */
+    float effective_power;   /**< 机械输出功率 Σ(K3·I·N) (W) */
+    float estimated_power;   /**< 按反馈量估算的总功率(W) */
+    float power_loss;        /**< measured − effective (W) */
+    float efficiency;        /**< effective / measured，正常 0.6~0.8 */
+    uint8_t error;           /**< 错误标志位 */
+    uint8_t motor_online;    /**< 在线电机位图 */
+} PowerStatus_s;
+
+/** @brief 初始化能量环状态机（上限默认 PM_CHASSIS_POWER_LIMIT_W） */
+void PowerManagerStateInit(PowerManagerState_s *pm);
+
+/** @brief 设置用户期望上限(W)（会被能量环夹在 [full, base] 区间内） */
+void PowerManagerStateSetUserLimit(PowerManagerState_s *pm, float power_w);
+
+/**
+ * @brief 每拍更新能量环与最终功率上限
+ * @param referee_online 裁判链路是否在线
+ * @param referee_limit  裁判下发的上限(W)，在线时每拍刷新
+ * @param buffer_j       缓冲能量(J)
+ * @param measured_w     裁判实测底盘功率(W)，仅用于状态观测
+ * @param cap_online     电容是否在线（本车传 0）
+ * @param dt             距上一拍的秒数
+ */
+void PowerManagerStateUpdate(PowerManagerState_s *pm, uint8_t referee_online, float referee_limit,
+                             float buffer_j, float measured_w, uint8_t cap_online, float dt);
+
 #endif /* POWER_MANAGER_H */

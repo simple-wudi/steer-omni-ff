@@ -296,13 +296,18 @@ volatile float chassis_dbg_power_cmd_limit; /* 本拍实际下发给功率模块
  *   ⚠ 不要用 PowerHeatData.chassis_power 去反推上限：那是 10Hz 的实测功率，
  *     静止时接近 0，用它判断"在线"会把正常静止误判成断连。
  *
- *   缓冲能量（buffer_energy）：默认不参与调节（PM_BUFFER_BONUS_ENABLE=0）。
- *   打开后可在缓冲充足时临时抬高上限，把额度花在加速/小陀螺爆发上。
+ *   缓冲能量（buffer_energy）接入能量环：缓冲低于 50J 时自动降额（最低 80W），
+ *   高于 50J 时保持裁判上限；若上层用 SetPowerLimit() 把目标设得更高（例如 120W），
+ *   缓冲充足时会真的放行，形成"爆发模式"。
  */
 static void UpdatePowerFeedback(void)
 {
+    uint8_t online = 0;
     float limit = PM_CHASSIS_POWER_LIMIT_W;
     float buffer = 0.0f;
+    float measured = 0.0f;
+    float dt;
+    static uint32_t dt_cnt;
 
     chassis_dbg_ref_online = 0.0f;
     chassis_dbg_ref_limit = 0.0f;
@@ -313,24 +318,28 @@ static void UpdatePowerFeedback(void)
     {
         float ref_limit = (float)referee_data->GameRobotState.chassis_power_limit;
 
+        online = 1;
+        limit = ref_limit;
         buffer = (float)referee_data->PowerHeatData.buffer_energy;
+        measured = (float)referee_data->PowerHeatData.chassis_power;
 
         chassis_dbg_ref_online = 1.0f;
         chassis_dbg_ref_limit = ref_limit;
         chassis_dbg_ref_buffer = buffer;
-        chassis_dbg_ref_power = (float)referee_data->PowerHeatData.chassis_power;
-
-        if (ref_limit > 1.0f)
-            limit = ref_limit;
-
-#if PM_BUFFER_BONUS_ENABLE
-        /* 保留 20J 应急额度，5s 摊完，最多多给 10W */
-        limit += PowerAllocBufferBonus(buffer, 20.0f, 5.0f, 10.0f);
-#endif
+        chassis_dbg_ref_power = measured;
     }
 
-    chassis_dbg_power_cmd_limit = limit;
-    SetPowerLimit(limit);
+    /* 真实周期：ChassisTask 是 200Hz，但被拖慢时能量环的 D 项会失真 */
+    dt = DWT_GetDeltaT(&dt_cnt);
+    if (dt <= 0.0f || dt > 0.1f)
+        dt = 0.005f;
+
+    /* 喂给功率模块：裁判反馈 + 能量环 + 错误状态机
+     * cap_online 恒 0（本车未装超级电容），状态机会据此走"无电容"分支 */
+    PowerControlSetRefereeFeedback(online, limit, buffer, measured, 0, dt);
+
+    /* 实际生效上限由能量环决定，这里只做观测 */
+    chassis_dbg_power_cmd_limit = GetPowerLimit();
 }
 
 void ChassisTask()

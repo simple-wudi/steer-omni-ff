@@ -26,8 +26,19 @@ static float power_control_out[DJI_MOTOR_CNT];                        // 最终�
 static float power_desired[DJI_MOTOR_CNT];                            // PID 期望电流(限幅前)
 static float power_speed_rpm[DJI_MOTOR_CNT];                          // 电机转子转速(rpm)
 
-static float chassis_max_power = PM_CHASSIS_POWER_LIMIT_W;            // 底盘功率上限(W)
-static float chassis_aux_power = 0.0f;                                // 转向电机占用的功率(W)
+static float chassis_aux_power = 0.0f;                 /* 转向电机占用的功率(W) */
+
+/* ---- 能量环 + 错误状态机（移植自 ENTERPRIZE） ---- */
+static PowerManagerState_s chassis_pm;                  /* 裁判上限 / 能量环 / 错误位 */
+static uint8_t power_pm_inited = 0;
+static float (*power_limit_callback)(void) = NULL;      /* 用户自定义功率曲线 */
+
+/* 电机掉线处理：掉线后 1s 内仍按最后有效反馈计功率 */
+static uint32_t motor_offline_cnt[DJI_MOTOR_CNT];
+static float motor_last_curr[DJI_MOTOR_CNT];
+static float motor_last_rpm[DJI_MOTOR_CNT];
+
+static volatile PowerStatus_s chassis_power_status;
 
 /* ---------------- 调试量 ---------------- */
 volatile float chassis_power_predict_total = 0.0f;
@@ -35,6 +46,13 @@ volatile float chassis_power_budget = 0.0f;
 volatile float chassis_power_scale = 1.0f;
 volatile float chassis_power_aux = 0.0f;
 volatile float chassis_power_limit_now = 0.0f;
+volatile float chassis_power_effective = 0.0f;
+volatile float chassis_power_estimated = 0.0f;
+volatile float chassis_power_loss = 0.0f;
+volatile float chassis_power_efficiency = 0.0f;
+volatile float chassis_power_error_flags = 0.0f;
+volatile float chassis_power_buffer = 0.0f;
+volatile float chassis_power_user_limit = 0.0f;
 volatile float chassis_power_debug_motor[PM_MAX_MOTORS];
 
 /**
@@ -71,14 +89,19 @@ static uint8_t sender_enable_flag[6] = {0};
  */
 void SetPowerLimit(float power_limit)
 {
-    if (power_limit < 0.0f)
-        power_limit = 0.0f;
-    chassis_max_power = power_limit;
+    if (!power_pm_inited)
+    {
+        PowerManagerStateInit(&chassis_pm);
+        power_pm_inited = 1;
+    }
+
+    /* 设置的是"用户期望上限"，每周期还会被能量环夹到 [full, base] 区间 */
+    PowerManagerStateSetUserLimit(&chassis_pm, power_limit);
 }
 
 float GetPowerLimit(void)
 {
-    return chassis_max_power;
+    return chassis_pm.max_power;
 }
 
 void PowerControlSetAuxPower(float power_w)
@@ -89,6 +112,38 @@ void PowerControlSetAuxPower(float power_w)
 float PowerControlGetAuxPower(void)
 {
     return chassis_aux_power;
+}
+
+void PowerControlSetRefereeFeedback(uint8_t referee_online, float referee_limit, float buffer_j,
+                                    float measured_w, uint8_t cap_online, float dt)
+{
+    if (!power_pm_inited)
+    {
+        PowerManagerStateInit(&chassis_pm);
+        power_pm_inited = 1;
+    }
+
+    /* 用户自定义功率曲线：返回负数表示不改 */
+    if (power_limit_callback != NULL)
+    {
+        float v = power_limit_callback();
+
+        if (v >= 0.0f)
+            PowerManagerStateSetUserLimit(&chassis_pm, v);
+    }
+
+    PowerManagerStateUpdate(&chassis_pm, referee_online, referee_limit, buffer_j,
+                            measured_w, cap_online, dt);
+}
+
+void PowerControlRegisterLimitCallback(float (*callback)(void))
+{
+    power_limit_callback = callback;
+}
+
+const PowerStatus_s *PowerControlGetStatus(void)
+{
+    return (const PowerStatus_s *)&chassis_power_status;
 }
 
 /**
@@ -266,6 +321,17 @@ DJIMotorInstance *PowerControlInit(Motor_Init_Config_s *config)
         power_speed_rpm[idx] = 0.0f;
         power_control_out[idx] = 0.0f;
 
+        motor_offline_cnt[idx] = 0;
+        motor_last_curr[idx] = 0.0f;
+        motor_last_rpm[idx] = 0.0f;
+
+        /* 第一次注册时就初始化能量环状态机（默认用户上限=100W） */
+        if (!power_pm_inited)
+        {
+            PowerManagerStateInit(&chassis_pm);
+            power_pm_inited = 1;
+        }
+
         dji_motor_instance[idx++] = instance;
     }
     else
@@ -324,15 +390,51 @@ void PowerControl()
         power_speed_rpm[i] = measure->speed_aps / 6.0f;
     }
 
-    /* ---- 2. 功率预算 ----
-     * 总上限 × (1-安全裕度) → 先扣掉转向 6020 的估算功耗（最多占 PM_STEER_BUDGET_RATE）
-     * → 剩下的才是驱动轮可用预算。转向用不完的额度会自动还给驱动。 */
-    limit = chassis_max_power * (1.0f - PM_POWER_COMPENSATION_ALPHA);
+    /* ---- 2. 电机在线检查 + 掉线保持 ----
+     * 电机掉线后 1s 内电调可能仍在执行最后一条指令，仍按最后有效反馈计功率，
+     * 并从可分配预算里预先扣除；否则其余电机会把全部预算分走，实际总功率超限。 */
+    uint8_t online_mask = 0;
+    float fixed_power = 0.0f;
+
+    for (i = 0; i < idx; ++i)
+    {
+        DJIMotorInstance *m = dji_motor_instance[i];
+        uint8_t online = DaemonIsOnline(m->daemon) ? 1U : 0U;
+
+        if (online)
+        {
+            motor_offline_cnt[i] = 0;
+            motor_last_curr[i] = power_desired[i];
+            motor_last_rpm[i] = power_speed_rpm[i];
+            online_mask |= (uint8_t)(1U << i);
+        }
+        else
+        {
+            if (motor_offline_cnt[i] < 1000U)
+                motor_offline_cnt[i]++;
+
+            if (motor_offline_cnt[i] < 1000U)
+                fixed_power += PowerMotorPredictPower(power_model_ptr[i],
+                                                      motor_last_curr[i], motor_last_rpm[i]);
+
+            power_desired[i] = 0.0f;
+            power_control_out[i] = 0.0f;
+        }
+    }
+
+    /* ---- 3. 功率预算 ----
+     * 生效上限 × (1-安全裕度) → 扣转向 6020 估算功耗 → 扣掉线电机的固定功耗
+     * → 剩下的才是驱动轮可用预算。 */
+    limit = chassis_pm.max_power * (1.0f - PM_POWER_COMPENSATION_ALPHA);
     drive_budget = PowerAllocSteerBudget(limit,
                                          chassis_aux_power * PM_STEER_POWER_SCALE,
                                          PM_STEER_BUDGET_RATE);
 
-    /* ---- 3. 统一比例限幅 ----
+    drive_budget -= fixed_power;
+    if (drive_budget < 0.0f)
+        drive_budget = 0.0f;
+
+    /* ---- 4. 统一比例限幅 ----
      * 两只驱动轮乘同一个系数，电流比 = PID 期望比 → 轮速比不变 → 不产生额外横摆力矩。
      * 这是半舵"不打滑"的核心：功率限幅只改变加速度大小，不改变航向。 */
     scale = PowerCalcUniformScale(power_model_ptr, power_desired, power_speed_rpm, idx, drive_budget);
@@ -343,32 +445,88 @@ void PowerControl()
             power_control_out[i] = power_desired[i] * scale;
     }
 
-    /* ---- 4. 单电机限幅 + 调试量 ---- */
-    chassis_power_predict_total = 0.0f;
-    for (i = 0; i < idx; ++i)
+    /* ---- 5. 单电机限幅 + 功率状态 ---- */
     {
-        float max_out = dji_motor_instance[i]->motor_controller.speed_PID.MaxOut;
+        float sum_cmd = 0.0f;
+        float eff_power = 0.0f;
+        float est_power = 0.0f;
 
-        if (max_out <= 0.0f)
-            max_out = 16384.0f;
+        for (i = 0; i < idx; ++i)
+        {
+            DJIMotorInstance *m = dji_motor_instance[i];
+            float max_out = m->motor_controller.speed_PID.MaxOut;
+            float fb_curr = m->measure.real_current;
+            float fb_rpm = m->measure.speed_aps / 6.0f;
+            float conv = power_model_ptr[i]->current_conversion;
 
-        if (power_control_out[i] > max_out)
-            power_control_out[i] = max_out;
-        else if (power_control_out[i] < -max_out)
-            power_control_out[i] = -max_out;
+            if (max_out <= 0.0f)
+                max_out = 16384.0f;
 
-        chassis_power_predict_total +=
-            PowerMotorPredictPower(power_model_ptr[i], power_desired[i], power_speed_rpm[i]);
+            if (power_control_out[i] > max_out)
+                power_control_out[i] = max_out;
+            else if (power_control_out[i] < -max_out)
+                power_control_out[i] = -max_out;
 
-        if (i < PM_MAX_MOTORS)
-            chassis_power_debug_motor[i] =
-                PowerMotorPredictPower(power_model_ptr[i], power_control_out[i], power_speed_rpm[i]);
+            sum_cmd += PowerMotorPredictPower(power_model_ptr[i], power_desired[i], power_speed_rpm[i]);
+            est_power += PowerMotorPredictPower(power_model_ptr[i], fb_curr, fb_rpm);
+
+            /* 机械输出功率 = K3·I·N（模型里的 τ·ω 项），用于算效率 */
+            eff_power += power_model_ptr[i]->k3 * (fb_curr / conv) * fb_rpm;
+
+            if (i < PM_MAX_MOTORS)
+                chassis_power_debug_motor[i] =
+                    PowerMotorPredictPower(power_model_ptr[i], power_control_out[i], power_speed_rpm[i]);
+        }
+
+        /* ---- 状态汇总（对应 ENTERPRIZE 的 PowerStatus） ---- */
+        chassis_power_status.user_max_power = chassis_pm.user_max_power;
+        chassis_power_status.max_power = chassis_pm.max_power;
+        chassis_power_status.sum_cmd_power = sum_cmd;
+        chassis_power_status.effective_power = eff_power;
+        chassis_power_status.estimated_power = est_power;
+        chassis_power_status.motor_online = online_mask;
+
+        {
+            float measured = chassis_pm.measured_power;
+
+            if (measured > 1.0f)
+            {
+                float eff_ratio = eff_power / measured;
+
+                if (eff_ratio > 1.0f)
+                    eff_ratio = 1.0f;
+                else if (eff_ratio < 0.0f)
+                    eff_ratio = 0.0f;
+
+                chassis_power_status.efficiency = eff_ratio;
+                chassis_power_status.power_loss = measured - eff_power;
+            }
+            else
+            {
+                chassis_power_status.efficiency = 0.0f;
+                chassis_power_status.power_loss = est_power - eff_power;
+            }
+        }
+
+        chassis_power_status.error = chassis_pm.error;
+
+        if (online_mask != (uint8_t)((idx >= 8) ? 0xFFU : ((1U << idx) - 1U)))
+            chassis_power_status.error |= PM_ERR_MOTOR_DISCONNECT;
+
+        chassis_power_predict_total = sum_cmd;
+        chassis_power_effective = eff_power;
+        chassis_power_estimated = est_power;
+        chassis_power_loss = chassis_power_status.power_loss;
+        chassis_power_efficiency = chassis_power_status.efficiency;
+        chassis_power_error_flags = (float)chassis_power_status.error;
+        chassis_power_buffer = chassis_pm.buffer_energy;
+        chassis_power_user_limit = chassis_pm.user_max_power;
     }
 
     chassis_power_scale = scale;
     chassis_power_budget = drive_budget;
     chassis_power_aux = chassis_aux_power;
-    chassis_power_limit_now = chassis_max_power;
+    chassis_power_limit_now = chassis_pm.max_power;
 
     for (i = 0; i < idx; i++)
     {
