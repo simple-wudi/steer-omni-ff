@@ -2,6 +2,7 @@
 #include "chassis_swerve.h" /* 半舵底盘落地层(仅 CHASSIS_TYPE==2 时被调用) */
 #include "robot_def.h"
 #include "power_control.h"
+#include "power_manager.h"
 #include "n630.h"
 #include "super_cap.h"
 #include "message_center.h"
@@ -277,6 +278,61 @@ static void EstimateSpeed()
 }
 #endif /* CHASSIS_TYPE != 2 */
 
+/* ---------------- 功率反馈: 裁判系统 → 底盘功率上限 ---------------- */
+volatile float chassis_dbg_ref_online;      /* 裁判链路在线 0/1 */
+volatile float chassis_dbg_ref_limit;       /* 裁判下发的底盘功率上限 W */
+volatile float chassis_dbg_ref_buffer;      /* 缓冲能量 J */
+volatile float chassis_dbg_ref_power;       /* 裁判测得的底盘实时功率 W */
+volatile float chassis_dbg_power_cmd_limit; /* 本拍实际下发给功率模块的上限 W */
+
+/**
+ * @brief 根据裁判系统反馈更新底盘功率上限
+ *
+ * @details
+ *   哨兵 2026 规则底盘功率上限 100W，裁判在线时应以下发的 chassis_power_limit 为准；
+ *   断连时回退到 PM_CHASSIS_POWER_LIMIT_W（同样是 100W），而不是继续用最后一帧的
+ *   陈旧数据，避免裁判掉线后底盘还按旧等级跑。
+ *
+ *   ⚠ 不要用 PowerHeatData.chassis_power 去反推上限：那是 10Hz 的实测功率，
+ *     静止时接近 0，用它判断"在线"会把正常静止误判成断连。
+ *
+ *   缓冲能量（buffer_energy）：默认不参与调节（PM_BUFFER_BONUS_ENABLE=0）。
+ *   打开后可在缓冲充足时临时抬高上限，把额度花在加速/小陀螺爆发上。
+ */
+static void UpdatePowerFeedback(void)
+{
+    float limit = PM_CHASSIS_POWER_LIMIT_W;
+    float buffer = 0.0f;
+
+    chassis_dbg_ref_online = 0.0f;
+    chassis_dbg_ref_limit = 0.0f;
+    chassis_dbg_ref_buffer = 0.0f;
+    chassis_dbg_ref_power = 0.0f;
+
+    if (referee_data != NULL && RefereeIsOnline())
+    {
+        float ref_limit = (float)referee_data->GameRobotState.chassis_power_limit;
+
+        buffer = (float)referee_data->PowerHeatData.buffer_energy;
+
+        chassis_dbg_ref_online = 1.0f;
+        chassis_dbg_ref_limit = ref_limit;
+        chassis_dbg_ref_buffer = buffer;
+        chassis_dbg_ref_power = (float)referee_data->PowerHeatData.chassis_power;
+
+        if (ref_limit > 1.0f)
+            limit = ref_limit;
+
+#if PM_BUFFER_BONUS_ENABLE
+        /* 保留 20J 应急额度，5s 摊完，最多多给 10W */
+        limit += PowerAllocBufferBonus(buffer, 20.0f, 5.0f, 10.0f);
+#endif
+    }
+
+    chassis_dbg_power_cmd_limit = limit;
+    SetPowerLimit(limit);
+}
+
 void ChassisTask()
 {
 #ifdef ONE_BOARD
@@ -291,7 +347,8 @@ void ChassisTask()
     chassis_debug_recv_offset_angle = chassis_cmd_recv.offset_angle;
     chassis_debug_recv_wz = chassis_cmd_recv.wz;
 
-    SetPowerLimit(1000000.0f);
+    /* 每拍更新功率上限：裁判在线取裁判下发值（哨兵 100W），断连回退固定值 */
+    UpdatePowerFeedback();
 
 #if CHASSIS_TYPE == 2
     /* ===== 半舵分支 =====

@@ -97,4 +97,12 @@ referee_info_t *RefereeInit(UART_HandleTypeDef *referee_usart_handle);
  */
 void RefereeSend(uint8_t *send, uint16_t tx_len);
 
+/**
+ * @brief 裁判系统链路是否在线
+ * @return 1 = 0.3s 内收到过裁判数据；0 = 断连
+ * @note  内部用的是 RefereeInit() 注册的 daemon，不需要额外维护时间戳。
+ *        断连时应回退到固定功率上限，而不是用最后一帧的陈旧数据。
+ */
+uint8_t RefereeIsOnline(void);
+
 #endif // !REFEREE_H

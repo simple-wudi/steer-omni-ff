@@ -147,3 +147,14 @@ void RefereeSend(uint8_t *send, uint16_t tx_len)
 	USARTSend(referee_usart_instance, send, tx_len, USART_TRANSFER_DMA);
 	osDelay(115);
 }
+
+/**
+ * @brief 裁判系统链路是否在线
+ * @note  RefereeRxCallback() 每收到一帧都会 DaemonReload()，
+ *        daemon 的 reload_count = 30 (0.3s)，所以这里直接问 daemon 即可。
+ */
+uint8_t RefereeIsOnline(void)
+{
+	return (referee_daemon != NULL) ? DaemonIsOnline(referee_daemon) : 0;
+}
+

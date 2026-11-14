@@ -1,21 +1,42 @@
 #include "power_control.h"
+#include "power_manager.h"
 #include "general_def.h"
 #include "bsp_dwt.h"
 #include "bsp_log.h"
 
-#define TORQUE_COEF 0.0003662109375f        // (20/16384)*(0.3), 电机转矩系数，与电流和转矩相关
-#define POWER_COEF 187.0f / 3591.0f / 9.55f // 电机机械功率系数，与力矩和转速相关，注意框架中速度单位为aps
-const float K1[4] = {1.23e-07, 1.23e-07, 1.23e-07, 1.23e-07};
-const float K2[4] = {1.453e-07, 1.453e-07, 1.453e-07, 1.453e-07};
-const float constant[4] = {4.081f, 4.081f, 4.081f, 4.081f};
+/*
+ * 功率控制：模型 + 限幅由 power_manager.c 提供（304 战队实测参数）。
+ * 本文件只负责：串级 PID → 收集电流/转速 → 统一比例限幅 → 组帧发送。
+ *
+ * 半舵适配要点：
+ *   1) 只统计通过 PowerControlInit() 注册的驱动电机（3508 x2）；
+ *      转向 6020 走 DJIMotorControl()，其功耗由 chassis_swerve.c 通过
+ *      PowerControlSetAuxPower() 上报，这里从预算中扣除；
+ *   2) 限幅用"统一比例"，两只轮子乘同一个系数，轮速比/航向不受影响。
+ */
 
 static uint8_t idx = 0; // register idx,是该文件的全局电机索引,在注册时使用
 /* DJI电机的实例,此处仅保存指针,内存的分配将通过电机实例初始化时通过malloc()进行 */
 static DJIMotorInstance *dji_motor_instance[DJI_MOTOR_CNT] = {NULL}; // 会在control任务中遍历该指针数组进行pid计算
-static float initial_torque[4];                                      // 电机输出轴实际转矩，单位N·m
-static float A, B, C;                                                // 测试用
-static float power_control_out[4], initial_give_power[4];            // 电机输出功率
-static float chassis_max_power, chassis_power, initial_total_power = 0.0f;
+
+/* ---- 功率模型相关 ---- */
+static PowerMotorModel_s power_model[DJI_MOTOR_CNT];                  // 各电机的功率模型
+static const PowerMotorModel_s *power_model_ptr[DJI_MOTOR_CNT];       // 传给分配器的指针数组
+static float power_control_out[DJI_MOTOR_CNT];                        // 最终下发的电流
+static float power_desired[DJI_MOTOR_CNT];                            // PID 期望电流(限幅前)
+static float power_speed_rpm[DJI_MOTOR_CNT];                          // 电机转子转速(rpm)
+
+static float chassis_max_power = PM_CHASSIS_POWER_LIMIT_W;            // 底盘功率上限(W)
+static float chassis_aux_power = 0.0f;                                // 转向电机占用的功率(W)
+
+/* ---------------- 调试量 ---------------- */
+volatile float chassis_power_predict_total = 0.0f;
+volatile float chassis_power_budget = 0.0f;
+volatile float chassis_power_scale = 1.0f;
+volatile float chassis_power_aux = 0.0f;
+volatile float chassis_power_limit_now = 0.0f;
+volatile float chassis_power_debug_motor[PM_MAX_MOTORS];
+
 /**
  * @brief 由于DJI电机发送以四个一组的形式进行,故对其进行特殊处理,用6个(2can*3group)can_instance专门负责发送
  *        该变量将在 DJIMotorControl() 中使用,分组在 MotorSenderGrouping()中进行
@@ -50,12 +71,24 @@ static uint8_t sender_enable_flag[6] = {0};
  */
 void SetPowerLimit(float power_limit)
 {
+    if (power_limit < 0.0f)
+        power_limit = 0.0f;
     chassis_max_power = power_limit;
 }
 
 float GetPowerLimit(void)
 {
     return chassis_max_power;
+}
+
+void PowerControlSetAuxPower(float power_w)
+{
+    chassis_aux_power = (power_w > 0.0f) ? power_w : 0.0f;
+}
+
+float PowerControlGetAuxPower(void)
+{
+    return chassis_aux_power;
 }
 
 /**
@@ -217,7 +250,29 @@ DJIMotorInstance *PowerControlInit(Motor_Init_Config_s *config)
     instance->daemon = DaemonRegister(&daemon_config);
 
     DJIMotorEnable(instance);
-    dji_motor_instance[idx++] = instance;
+
+    /* ---- 按电机类型装载功率模型 ----
+     * 半舵的驱动轮是 M3508；如果以后有人把其它电机接到这个入口，
+     * 这里会自动选对应的实测参数。 */
+    if (idx < DJI_MOTOR_CNT)
+    {
+        if (instance->motor_type == GM6020)
+            PowerMotorModelInitGm6020(&power_model[idx]);
+        else
+            PowerMotorModelInitM3508(&power_model[idx]);
+
+        power_model_ptr[idx] = &power_model[idx];
+        power_desired[idx] = 0.0f;
+        power_speed_rpm[idx] = 0.0f;
+        power_control_out[idx] = 0.0f;
+
+        dji_motor_instance[idx++] = instance;
+    }
+    else
+    {
+        LOGERROR("[power_control] too many motors, increase DJI_MOTOR_CNT");
+    }
+
     return instance;
 }
 
@@ -232,23 +287,23 @@ void PowerControl()
     Motor_Controller_s *motor_controller;   // 电机控制器
     DJI_Motor_Measure_s *measure;           // 电机测量值
     float pid_measure, pid_ref;             // 电机PID测量值和设定值
-    initial_total_power = 0.0f;
-    // 遍历所有电机实例,进行串级PID的计算并设置发送报文的值
-    for (size_t i = 0; i < idx; ++i) // idx实际上是4个
-    {                                // 减小访存开销,先保存指针引用
+    float limit, drive_budget, scale;
+    uint8_t i;
+
+    /* ---- 1. 串级 PID：算出每只电机的期望电流，并记录转子转速 ---- */
+    for (i = 0; i < idx; ++i)
+    {
         motor = dji_motor_instance[i];
         motor_setting = &motor->motor_settings;
         motor_controller = &motor->motor_controller;
         measure = &motor->measure;
-        pid_ref = motor_controller->pid_ref; // 保存设定值,防止motor_controller->pid_ref在计算过程中被修改
+
+        pid_ref = motor_controller->pid_ref; // 保存设定值,防止在计算过程中被修改
         if (motor_setting->motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
-            pid_ref *= -1; // 设置反转
+            pid_ref *= -1;
 
-        // pid_ref会顺次通过被启用的闭环充当数据的载体
-        // 计算位置环,只有启用位置环且外层闭环为位置时会计算速度环输出
-
-        // 计算速度环,(外层闭环为速度或位置)且(启用速度环)时会计算速度环
-        if ((motor_setting->close_loop_type & SPEED_LOOP) && (motor_setting->outer_loop_type & (ANGLE_LOOP | SPEED_LOOP)))
+        if ((motor_setting->close_loop_type & SPEED_LOOP) &&
+            (motor_setting->outer_loop_type & (ANGLE_LOOP | SPEED_LOOP)))
         {
             if (motor_setting->feedforward_flag & SPEED_FEEDFORWARD)
                 pid_ref += *motor_controller->speed_feedforward_ptr;
@@ -256,67 +311,66 @@ void PowerControl()
             if (motor_setting->speed_feedback_source == OTHER_FEED)
                 pid_measure = *motor_controller->other_speed_feedback_ptr;
             else // MOTOR_FEED
-                pid_measure = measure->speed_aps / 6.0f; // 电机的速度单位是度每秒,转换为rpm
-            // 更新pid_ref进入下一个环
+                pid_measure = measure->speed_aps / 6.0f; // 度每秒 → 转子 rpm
+
             pid_ref = PIDCalculate(&motor_controller->speed_PID, pid_measure, pid_ref);
-            initial_torque[i] = pid_ref;
-            power_control_out[i] = pid_ref;
-            A = K1[i] * initial_torque[i] * initial_torque[i];
-            B = K2[i] * pid_measure * pid_measure;
-            C = POWER_COEF * pid_measure * initial_torque[i] * TORQUE_COEF;
-            initial_give_power[i] = A + B + C + constant[i];
         }
 
         if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
             pid_ref *= -1;
 
-        // 获取最终输出
         power_control_out[i] = pid_ref;
-    }
-    for (uint8_t i = 0; i < idx; i++)
-    {
-        if (initial_give_power[i] < 0)
-        {
-            continue;
-        }
-        initial_total_power += initial_give_power[i];
-    }
-    if (initial_total_power > chassis_max_power)
-    {
-        float ratio = chassis_max_power / initial_total_power; // 根据允许的最大功率进行放缩
-        for (uint8_t i = 0; i < idx; i++)
-        {
-            motor = dji_motor_instance[i];
-            measure = &motor->measure;
-            pid_measure = measure->speed_aps / 6.0f; // 电机的速度单位是度每秒,转换为rpm
-            initial_give_power[i] *= ratio;
-            if (initial_give_power[i] < 0) // 功率小于零，表明依靠发电减速，因此不算入功率统计
-            {
-                continue;
-            }
-            float a = K1[i];
-            float b = TORQUE_COEF * POWER_COEF * pid_measure;
-            float c = K2[i] * pid_measure * pid_measure - initial_give_power[i] + constant[i];
-            if (power_control_out[i] > 0)
-            {
-                power_control_out[i] = (-b + sqrt(b * b - 4 * a * c)) / (2 * a);
-                if (power_control_out[i] > 15000)
-                {
-                    power_control_out[i] = 15000;
-                }
-            }
-            else
-            {
-                power_control_out[i] = (-b - sqrt(b * b - 4 * a * c)) / (2 * a);
-                if (power_control_out[i] < -15000)
-                {
-                    power_control_out[i] = -15000;
-                }
-            }
-        }
+        power_desired[i] = pid_ref;
+        power_speed_rpm[i] = measure->speed_aps / 6.0f;
     }
 
-    for (uint8_t i = 0; i < idx; i++)
+    /* ---- 2. 功率预算 ----
+     * 总上限 × (1-安全裕度) → 先扣掉转向 6020 的估算功耗（最多占 PM_STEER_BUDGET_RATE）
+     * → 剩下的才是驱动轮可用预算。转向用不完的额度会自动还给驱动。 */
+    limit = chassis_max_power * (1.0f - PM_POWER_COMPENSATION_ALPHA);
+    drive_budget = PowerAllocSteerBudget(limit,
+                                         chassis_aux_power * PM_STEER_POWER_SCALE,
+                                         PM_STEER_BUDGET_RATE);
+
+    /* ---- 3. 统一比例限幅 ----
+     * 两只驱动轮乘同一个系数，电流比 = PID 期望比 → 轮速比不变 → 不产生额外横摆力矩。
+     * 这是半舵"不打滑"的核心：功率限幅只改变加速度大小，不改变航向。 */
+    scale = PowerCalcUniformScale(power_model_ptr, power_desired, power_speed_rpm, idx, drive_budget);
+
+    if (scale < 1.0f)
+    {
+        for (i = 0; i < idx; ++i)
+            power_control_out[i] = power_desired[i] * scale;
+    }
+
+    /* ---- 4. 单电机限幅 + 调试量 ---- */
+    chassis_power_predict_total = 0.0f;
+    for (i = 0; i < idx; ++i)
+    {
+        float max_out = dji_motor_instance[i]->motor_controller.speed_PID.MaxOut;
+
+        if (max_out <= 0.0f)
+            max_out = 16384.0f;
+
+        if (power_control_out[i] > max_out)
+            power_control_out[i] = max_out;
+        else if (power_control_out[i] < -max_out)
+            power_control_out[i] = -max_out;
+
+        chassis_power_predict_total +=
+            PowerMotorPredictPower(power_model_ptr[i], power_desired[i], power_speed_rpm[i]);
+
+        if (i < PM_MAX_MOTORS)
+            chassis_power_debug_motor[i] =
+                PowerMotorPredictPower(power_model_ptr[i], power_control_out[i], power_speed_rpm[i]);
+    }
+
+    chassis_power_scale = scale;
+    chassis_power_budget = drive_budget;
+    chassis_power_aux = chassis_aux_power;
+    chassis_power_limit_now = chassis_max_power;
+
+    for (i = 0; i < idx; i++)
     {
         motor = dji_motor_instance[i];
         set = (int16_t)power_control_out[i];

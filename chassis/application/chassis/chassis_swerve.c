@@ -24,6 +24,7 @@
 
 #include "dji_motor.h"
 #include "power_control.h"
+#include "power_manager.h"
 #include "general_def.h"
 #include "bsp_dwt.h"
 #include "bsp_log.h"
@@ -64,6 +65,7 @@ volatile float swerve_dbg_rpm_fb0;    /* 轮0 驱动实测 rpm */
 volatile float swerve_dbg_rpm_fb1;    /* 轮1 驱动实测 rpm */
 volatile float swerve_dbg_flip0;      /* 轮0 是否走了反向解 0/1 */
 volatile float swerve_dbg_flip1;      /* 轮1 是否走了反向解 0/1 */
+volatile float swerve_dbg_steer_power; /* 转向 6020 估算功耗 W(会从底盘功率预算中扣除) */
 
 /* ================================================================== */
 /*                           内部变量                                  */
@@ -74,6 +76,40 @@ static DJIMotorInstance *swerve_drive[STEERING_MODULE_CNT]; /* 驱动 3508 */
 
 static Steering_Out_s s_out;      /* 最近一拍的解算结果(调试用) */
 static uint32_t       s_dt_cnt;   /* DWT 算 dt 用 */
+static PowerMotorModel_s s_steer_model; /* GM6020 功率模型(304 实测参数), 只用于估算功耗 */
+
+/* ------------------------------------------------------------------ */
+
+/**
+ * @brief 估算转向 6020 的功耗并上报给功率控制模块
+ *
+ * @details
+ *   半舵的 2 只 6020 走 DJIMotorControl()，不在 power_control.c 的限幅范围里，
+ *   但它们顶角时确实消耗功率（小陀螺、原地转向时尤其明显）。
+ *   这里用 304 战队的 GM6020 实测模型，按"反馈电流 × 反馈转速"估算，
+ *   再交给 PowerControlSetAuxPower() 从底盘总预算中扣除。
+ *
+ *   只"记账"、不"限幅"：舵向是位置环，直接砍电流会让舵角跟不上，
+ *   而且舵向功率本来就小于驱动，扣预算已经足够安全。
+ */
+static void SwerveUpdateAuxPower(void)
+{
+    float power = 0.0f;
+    uint8_t i;
+
+    for (i = 0; i < STEERING_MODULE_CNT; i++)
+    {
+        power += PowerMotorPredictPower(&s_steer_model,
+                                        swerve_steer[i]->measure.real_current,
+                                        swerve_steer[i]->measure.speed_aps / 6.0f);
+    }
+
+    if (power < 0.0f)
+        power = 0.0f;
+
+    swerve_dbg_steer_power = power;
+    PowerControlSetAuxPower(power);
+}
 
 /* ------------------------------------------------------------------ */
 static float SwerveClampW(float w)
@@ -185,6 +221,10 @@ void ChassisSwerveInit(void)
 
     /* ---- 解算层 ---- */
     Steering_Init();
+
+    /* 转向功率估算模型（GM6020，304 战队实测参数） */
+    PowerMotorModelInitGm6020(&s_steer_model);
+
     swerve_dbg_w_cmd = 0.0f;
     SwerveDebugUpdate(0.0f);
 
@@ -204,6 +244,9 @@ void ChassisSwerveUpdate(const Chassis_Ctrl_Cmd_s *cmd)
     uint8_t zero_force;
 
     if (cmd == 0) return;
+
+    /* 先结算转向功耗：无论后面是急停还是正常跑，都要把这部分从预算里扣掉 */
+    SwerveUpdateAuxPower();
 
     /* ---------- 1) 取实测舵角(0~360 原始角) ---------- */
     raw[0] = swerve_steer[0]->measure.angle_single_round;
