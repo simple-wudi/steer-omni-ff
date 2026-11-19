@@ -382,6 +382,12 @@ void PowerControl()
             pid_ref = PIDCalculate(&motor_controller->speed_PID, pid_measure, pid_ref);
         }
 
+        /* 电流前馈(物理效应补偿): S 曲线惯性 / 库仑 / 粘滞力矩
+         * 注: dji_motor.c 一直支持它, 但 power_control.c 之前漏了这一段,
+         *     导致绑定了 current_feedforward_ptr 也不生效。 */
+        if (motor_setting->feedforward_flag & CURRENT_FEEDFORWARD)
+            pid_ref += *motor_controller->current_feedforward_ptr;
+
         if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
             pid_ref *= -1;
 

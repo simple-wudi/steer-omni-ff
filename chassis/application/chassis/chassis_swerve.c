@@ -25,9 +25,20 @@
 #include "dji_motor.h"
 #include "power_control.h"
 #include "power_manager.h"
+#include "chassis_feedforward.h"
 #include "general_def.h"
 #include "bsp_dwt.h"
 #include "bsp_log.h"
+
+/* ---- 前馈用单位换算 ----
+ * 前馈模块工作在【输出轴 rad/s】; steering 输出的是【转子 rpm】。
+ * gear_ratio = SWERVE_GEAR_RATIO(19.2032)
+ */
+#define SWERVE_RPM2OUT   (0.10471976f / SWERVE_GEAR_RATIO) /* rpm -> 输出轴 rad/s */
+#define SWERVE_OUT2RPM   (1.0f / SWERVE_RPM2OUT)           /* 输出轴 rad/s -> rpm */
+
+/* 舵角误差超过该值时冻结前馈规划(含 ±180° 翻轮过程) */
+#define SWERVE_FF_ERR_GATE_DEG  (10.0f)
 
 /* ---- 电机 ID(与电调/拨码实际设置一致, 改这里就够了) ---- */
 #define SWERVE_STEER_TX_ID0 5
@@ -210,17 +221,28 @@ void ChassisSwerveInit(void)
             /* ⚠ 这里永远保持 NORMAL: 轮子的正反由 steering.h 里的 SWERVE_MOD*_DIR 决定,
              *   两边同时取反会互相抵消 */
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
+            /* 电流前馈: 由 chassis_feedforward 提供惯性/库仑/粘滞补偿 */
+            .feedforward_flag = CURRENT_FEEDFORWARD,
         },
         .motor_type = M3508,
     };
 
+    /* 绑定左右驱动轮的前馈输出(左 -> chassis_ff_lf, 右 -> chassis_ff_rf) */
+    drive_cfg.controller_param_init_config.current_feedforward_ptr = &chassis_ff_lf;
     swerve_drive[0] = PowerControlInit(&drive_cfg);
 
     drive_cfg.can_init_config.tx_id = SWERVE_DRIVE_TX_ID1;
+    drive_cfg.controller_param_init_config.current_feedforward_ptr = &chassis_ff_rf;
     swerve_drive[1] = PowerControlInit(&drive_cfg);
 
     /* ---- 解算层 ---- */
     Steering_Init();
+
+    /* ---- 前馈层: 二阶 S 曲线 + 惯性/库仑/粘滞 ---- */
+    ChassisFeedforwardInit();
+
+    /* ---- 自转规划器(角加速度/角加加速度限幅) ---- */
+    ChassisSpinPlanInit();
 
     /* 转向功率估算模型（GM6020，304 战队实测参数） */
     PowerMotorModelInitGm6020(&s_steer_model);
@@ -281,6 +303,10 @@ void ChassisSwerveUpdate(const Chassis_Ctrl_Cmd_s *cmd)
         w_cmd = 0.0f;
     }
 
+    /* 自转二阶规划: 把阶跃的 w 变成限了角加速度/角加加速度的平滑轨迹
+     * (规划器内部用 deg/s, 这里换进换出) */
+    w_cmd = ChassisSpinPlan(w_cmd * RAD_2_DEGREE) * DEGREE_2_RAD;
+
     in.w = w_cmd;
 
     /* ---------- 4) 解算 ---------- */
@@ -291,6 +317,10 @@ void ChassisSwerveUpdate(const Chassis_Ctrl_Cmd_s *cmd)
     if (zero_force)
     {
         Steering_Reset();
+
+        /* 急停时前馈必须清零, 否则 power_control 会带着上一拍的力矩前馈下发 */
+        chassis_ff_lf = 0.0f;
+        chassis_ff_rf = 0.0f;
 
         for (i = 0; i < STEERING_MODULE_CNT; i++)
         {
@@ -311,19 +341,63 @@ void ChassisSwerveUpdate(const Chassis_Ctrl_Cmd_s *cmd)
         return;
     }
 
-    /* ---------- 6) 下发 ---------- */
-    for (i = 0; i < STEERING_MODULE_CNT; i++)
+    /* ---------- 6) 前馈(物理效应补偿) ----------
+     * 输入输出统一用【输出轴 rad/s】:
+     *   vt     = steering 下发的轮速(转子 rpm) -> 输出轴 rad/s
+     *   v_meas = 实测转子 rpm -> 输出轴 rad/s(乘 dir 与 vt 同号)
+     *
+     * ⚠ 舵角未到位(含 ±180° 翻轮过程)时, 用实测速度当给定:
+     *   否则"舵角变化导致轮速目标跳变"会被规划器当成急加速, 前馈凭空出力。 */
     {
-        DJIMotorEnable(swerve_steer[i]);
-        DJIMotorEnable(swerve_drive[i]);
+        float vt_ref[STEERING_MODULE_CNT];   /* steering 原始目标(含 atten) */
+        float vt_ff[STEERING_MODULE_CNT];    /* 喂给前馈规划器 / 规划后速度 */
+        float v_meas_ff[STEERING_MODULE_CNT];
+        const Steering_Config_s *cfg = Steering_Config();
 
-        /* 舵向: 把"误差"喂给电机自带的角度环。
-         * 目标 = 当前连续角 + 误差, 于是角度环内部算出来的误差正好就是我们想要的,
-         * 既不用管多圈, 也不用手动归一化。 */
-        DJIMotorSetRef(swerve_steer[i],
-                       swerve_steer[i]->measure.total_angle + s_out.err_deg[i]);
+        for (i = 0; i < STEERING_MODULE_CNT; i++)
+        {
+            const float dir    = cfg->mod[i].dir;
+            const float v_meas = (swerve_drive[i]->measure.speed_aps / 6.0f) * SWERVE_RPM2OUT * dir;
 
-        /* 驱动: 目标就是转子 rpm */
-        DJIMotorSetRef(swerve_drive[i], s_out.target_rpm[i]);
+            vt_ref[i]    = s_out.target_rpm[i] * SWERVE_RPM2OUT;
+            v_meas_ff[i] = v_meas;
+
+            /* 舵角未到位(含 ±180° 翻轮): 让规划器"跟着实测走",
+             * 避免把舵角变化当成急加速而凭空出力 */
+            if (fabsf(s_out.err_deg[i]) > SWERVE_FF_ERR_GATE_DEG)
+                vt_ff[i] = v_meas;
+            else
+                vt_ff[i] = vt_ref[i];
+        }
+
+        ChassisFeedforward(vt_ff, v_meas_ff);
+
+        /* ---------- 7) 下发 ---------- */
+        for (i = 0; i < STEERING_MODULE_CNT; i++)
+        {
+            DJIMotorEnable(swerve_steer[i]);
+            DJIMotorEnable(swerve_drive[i]);
+
+            /* 舵向: 把"误差"喂给电机自带的角度环。
+             * 目标 = 当前连续角 + 误差, 于是角度环内部算出来的误差正好就是我们想要的,
+             * 既不用管多圈, 也不用手动归一化。 */
+            DJIMotorSetRef(swerve_steer[i],
+                           swerve_steer[i]->measure.total_angle + s_out.err_deg[i]);
+
+            /* 驱动: 舵角到位时用【规划后】速度(平滑), 否则用 steering 原始目标
+             * (它已经带了 |cos(err)| 衰减, 不会在舵角差很大时硬推) */
+            if (fabsf(s_out.err_deg[i]) > SWERVE_FF_ERR_GATE_DEG)
+            {
+                DJIMotorSetRef(swerve_drive[i], vt_ref[i] * SWERVE_OUT2RPM);
+            }
+            else
+            {
+#if CHASSIS_FF_USE_PLANNED_REF
+                DJIMotorSetRef(swerve_drive[i], vt_ff[i] * SWERVE_OUT2RPM);
+#else
+                DJIMotorSetRef(swerve_drive[i], vt_ref[i] * SWERVE_OUT2RPM);
+#endif
+            }
+        }
     }
 }

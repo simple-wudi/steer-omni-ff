@@ -157,6 +157,7 @@ application/gimbal/gimbal.c \
 application/chassis/chassis.c \
 application/chassis/steering.c \
 application/chassis/chassis_swerve.c \
+application/chassis/chassis_feedforward.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
 application/robot.c \
