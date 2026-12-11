@@ -99,6 +99,7 @@ typedef struct
 
         uint8_t switch_left;  // 左侧开关
         uint8_t switch_right; // 右侧开关
+        uint8_t switch_spin;  // SBUS CH10 / SwD
     } rc;
     struct
     {
@@ -129,5 +130,9 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle);
  * @return uint8_t 1:在线 0:离线
  */
 uint8_t RemoteControlIsOnline();
+
+// Plain global monitor variables; valid after RemoteControlInit().
+extern volatile int16_t rc_right_x, rc_right_y, rc_left_x, rc_left_y, rc_dial;
+extern volatile unsigned int rc_switch_left, rc_switch_right, rc_switch_spin, rc_online;
 
 #endif

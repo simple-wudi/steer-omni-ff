@@ -32,3 +32,12 @@ JLinkLog.txt
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ===== 本地备份 / 调试草稿 / 打包产物 =====
+*.bak
+_*.txt
+_gimbal_rc.patch
+chassis.zip
+
+# ===== EmberProbe 调试工具(不进 PR) =====
+gimbal/.agents/

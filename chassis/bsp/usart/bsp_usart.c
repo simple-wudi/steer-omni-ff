@@ -18,6 +18,10 @@
 static uint8_t idx;
 static USARTInstance *usart_instance[DEVICE_USART_CNT] = {NULL};
 
+/* 诊断: 串口错误回调计数. 校验/帧/溢出错误持续增长, 说明波特率或电平极性不对 */
+volatile uint32_t bsp_usart_error_count;
+volatile uint32_t bsp_usart_last_error_code;
+
 /**
  * @brief 启动串口服务,会在每个实例注册之后自动启用接收,当前实现为DMA接收,后续可能添加IT和BLOCKING接收
  *
@@ -33,6 +37,22 @@ void USARTServiceInit(USARTInstance *_instance)
     // 这是HAL库的一个设计失误,发生DMA传输完成/半完成以及串口IDLE中断都会触发HAL_UARTEx_RxEventCallback()
     // 我们只希望处理第一种和第三种情况,因此直接关闭DMA半传输中断
     __HAL_DMA_DISABLE_IT(_instance->usart_handle->hdmarx, DMA_IT_HT);
+}
+
+HAL_StatusTypeDef USARTConfigure(UART_HandleTypeDef *handle, uint32_t baud_rate,
+                                uint32_t word_length, uint32_t parity, uint32_t stop_bits)
+{
+    if (handle == NULL) return HAL_ERROR;
+    for (uint8_t i = 0; i < idx; ++i)
+        if (usart_instance[i]->usart_handle == handle) return HAL_BUSY;
+    // CubeMX must initialize this UART and its pins/DMA before this call.
+    if (HAL_UART_GetState(handle) != HAL_UART_STATE_READY) return HAL_BUSY;
+    handle->Init.BaudRate = baud_rate;
+    handle->Init.WordLength = word_length;
+    handle->Init.Parity = parity;
+    handle->Init.StopBits = stop_bits;
+    // READY state avoids re-running MSP initialization or changing DMA routing.
+    return HAL_UART_Init(handle);
 }
 
 USARTInstance *USARTRegister(USART_Init_Config_s *init_config)
@@ -82,10 +102,8 @@ void USARTSend(USARTInstance *_instance, uint8_t *send_buf, uint16_t send_size, 
 /* 串口发送时,gstate会被设为BUSY_TX */
 uint8_t USARTIsReady(USARTInstance *_instance)
 {
-    if (_instance->usart_handle->gState | HAL_UART_STATE_BUSY_TX)
-        return 0;
-    else
-        return 1;
+    // 之前的写法 `gState | BUSY_TX` 是位或, 结果恒非 0, 永远返回"忙"
+    return (uint8_t)(_instance->usart_handle->gState == HAL_UART_STATE_READY);
 }
 
 /**
@@ -107,6 +125,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
         { // call the callback function if it is not NULL
             if (usart_instance[i]->module_callback != NULL)
             {
+                usart_instance[i]->recv_size = Size;
                 usart_instance[i]->module_callback();
                 memset(usart_instance[i]->recv_buff, 0, Size); // 接收结束后清空buffer,对于变长数据是必要的
             }
@@ -126,6 +145,8 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
  */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
+    ++bsp_usart_error_count;
+    bsp_usart_last_error_code = huart->ErrorCode;
     for (uint8_t i = 0; i < idx; ++i)
     {
         if (huart == usart_instance[i]->usart_handle)

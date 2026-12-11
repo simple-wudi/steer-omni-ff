@@ -1,16 +1,8 @@
 #ifndef GIMBAL_H
 #define GIMBAL_H
 
-/**
- * @brief 初始化云台,会被RobotInit()调用
- * 
- */
-void GimbalInit();
+/* 云台应用初始化和周期任务，由 robot 调用。 */
+void GimbalInit(void);
+void GimbalTask(void);
 
-/**
- * @brief 云台任务
- * 
- */
-void GimbalTask();
-
-#endif // GIMBAL_H
+#endif

@@ -38,7 +38,20 @@ void RobotInit()
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
     ChassisInit();
+#if defined(CHASSIS_BOARD)
+    /* 底盘板上的 Yaw（GM6020/CAN2）: 不初始化/不跑任务，0x351 就没有反馈，
+     * 云台算出的 offset_angle 永远是 0。 */
     GimbalInit();
+#endif
+
+    /* 云台: 只有整车/云台板才有。
+     * 底盘板跑 GimbalInit() 会在 CAN2 上注册一堆不存在的云台电机(还会往 CAN 上发帧)。 */
+#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+    GimbalInit();
+#endif
+
+    /* 打弹: 拨盘(DM4340)挂在底盘板 CAN2 上。
+     * 上电即转，ShootTask 必须每拍发 MIT 帧，否则达妙电机会掉使能。 */
     ShootInit();
 #endif
 
@@ -58,8 +71,16 @@ void RobotTask()
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
     ChassisTask();
+#if defined(CHASSIS_BOARD)
     GimbalTask();
+#endif
+
+    /* 打弹: 要每拍(200Hz)发一次 MIT 帧, 否则达妙电机会掉使能。 */
     ShootTask();
+
+#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+    GimbalTask();
+#endif
 #endif
 
 }

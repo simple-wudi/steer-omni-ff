@@ -1,0 +1,2 @@
+# 统一换行符为 LF(仓库内),避免 CRLF/LF 造成整文件噪声 diff。
+* text=auto

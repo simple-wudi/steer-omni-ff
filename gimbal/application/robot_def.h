@@ -18,6 +18,7 @@
 
 #define CHASSIS_USE_N630_VESC 0 //1为底盘用N630
 #define CHASSIS_TYPE 0 //0为全向轮底盘，1为麦克纳姆轮底盘
+#define REMOTE_CONTROL_USE_SBUS 1 // 0=DJI DBUS，1=SBUS
 
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
 // #define ONE_BOARD // 单板控制整车
@@ -174,7 +175,15 @@ typedef struct
     float chassis_rotate_wz;
 
     gimbal_mode_e gimbal_mode;
+    uint8_t yaw_world_hold;
 } Gimbal_Ctrl_Cmd_s;
+
+/* 独立应用消息，不加入云台/底盘 CAN 协议结构。request: 0停止、1展开、2折叠。 */
+typedef struct
+{
+    unsigned int request;
+    unsigned int enabled;
+} Fold_Ctrl_Cmd_s;
 
 // cmd发布的发射控制数据,由shoot订阅
 typedef struct
@@ -187,14 +196,6 @@ typedef struct
     uint8_t rest_heat;
     float shoot_rate; // 连续发射的射频,unit per s,发/秒
 } Shoot_Ctrl_Cmd_s;
-typedef struct
-{
-    float yaw_ref;//yaw 目标角度
-    float yaw_angle;//yaw 角度外部反馈
-    float yaw_gyro;//yaw 速度外部反馈
-    uint8_t enable;//yaw 电机使能
-    uint8_t mode;//当前云台控制模式
-} Yaw_Ctrl_Cmd_s;
 
 
 
@@ -224,10 +225,25 @@ typedef struct
 typedef struct
 {
     attitude_t gimbal_imu_data;
-    uint16_t yaw_motor_single_round_angle;
+    float yaw_motor_single_round_angle;
     uint16_t pitch_motor_single_round_angle;
     uint8_t yaw_online;
+    uint8_t yaw_world_hold_active;
+    uint8_t pitch_working; // 展开就绪后允许摇杆俯仰
 } Gimbal_Upload_Data_s;
+
+/* yaw 电机已迁回底盘 CAN2：云台→底盘命令走 CAN1 0x350，底盘→云台反馈走 0x351。 */
+typedef struct
+{
+    float yaw_target_deg;
+    unsigned int enable;
+} Yaw_Ctrl_Cmd_s;
+
+typedef struct
+{
+    float yaw_motor_angle_deg; // yaw 电机单圈角(度)，用于 offset_angle
+    unsigned int online;
+} Yaw_Upload_Data_s;
 
 /* [修改] 必须与底盘板 application/robot_def.h 里的定义【完全一致】!
  * 原因:can_comm 会校验接收报文中的长度字节是否等于本端的 recv_data_len,
@@ -240,13 +256,6 @@ typedef struct
     float loader_speed;   // 拨盘转速(转子,度/秒) —— 卡弹检测的核心判据
     float loader_current; // 拨盘实际电流 —— 配合判断是否在硬顶
 } Shoot_Upload_Data_s;
-typedef struct
-{
-    uint16_t yaw_motor_single_round_angle;
-    float yaw_angle;
-    float yaw_speed;
-    uint8_t online;
-} Yaw_Upload_Data_s;
 
 
 #pragma pack() // 开启字节对齐,结束前面的#pragma pack(1)

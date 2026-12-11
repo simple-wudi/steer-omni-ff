@@ -8,6 +8,216 @@
 #include "general_def.h"
 #include "can_comm.h"
 
+/* ======================================================================
+ * 打弹用哪套电机:
+ *   1 = DM4340(达妙, MIT 模式) —— 上电低速恒转, 用于临时验证
+ *   0 = 原来的 M3508 拨盘(走 CANComm 0x314, 需要云台板转发指令)
+ * ====================================================================== */
+#define SHOOT_USE_DM4340    1
+
+#if SHOOT_USE_DM4340
+
+#include "dm4340.h"
+#include "bsp_log.h"
+
+#include <string.h> /* memset / memcpy */
+
+/* ---- 拨盘参数: 改这里 ---- */
+#define DM_LOADER_SLOTS      (NUM_PER_CIRCLE)   /* 弹槽数(robot_def.h 里 = 10) */
+
+#define DM_LOADER_CAN        hcan2      /* 挂在底盘 CAN2 */
+#define DM_LOADER_TX_ID      (0x002u)   /* 电机 CAN ID            */
+#define DM_LOADER_RX_ID      (0x012u)   /* MASTER ID(反馈帧)      */
+
+/* 云台板 <-> 底盘板 打弹指令: 云台 CAN1 发 0x314, 底盘 CAN1 回 0x313。 */
+#define DM_LOADER_CMD_RX_ID  (0x314u)
+#define DM_LOADER_FB_TX_ID   (0x313u)
+
+/* 方向: 正速度应当"把弹拨出去"。实车反了就改成 -1.0f。 */
+#define DM_LOADER_DIR        (+1.0f)
+/* 目标转速上限(输出轴 rad/s): 20 rad/s 约等于 31 发/秒 @10 槽。 */
+#define DM_LOADER_MAX_RAD_S  (20.0f)
+/* 加减速斜坡 rad/s^2: 40 时约 0.5s 从 0 加到 20 rad/s。 */
+#define DM_LOADER_ACCEL      (40.0f)
+
+#define DM_LOADER_TEST_KD    (4.5f)     /* 内置速度阻尼(相当于 P), 上限 5 —— 调高更"咬得住"转速 */
+#define DM_LOADER_TEST_KI    (2.0f)     /* 软件积分(消掉稳态掉速), 0 = 关掉 */
+#define DM_LOADER_TAU_FF_MAX (3.0f)     /* 积分前馈力矩上限 N·m, 卡弹时最多顶这么大 */
+
+static DM4340Instance *loader_dm;
+static CANCommInstance *shoot_can_comm;
+static Shoot_Ctrl_Cmd_s shoot_cmd_recv;         /* 云台下发的发射指令 */
+static Shoot_Upload_Data_s shoot_feedback_send; /* 回传: 拨盘角度/转速/力矩 */
+static uint32_t loader_last_enable_ms;
+static uint8_t  loader_enabled;      /* 1 = 当前已发过使能 */
+static float    loader_vel_cmd;      /* 斜坡后的目标转速 rad/s(输出轴) */
+static float    loader_vel_integ;    /* 速度环积分项(输出为前馈力矩 N·m) */
+
+/* VarScope / 调试器里直接加名字就能看 */
+volatile float    dm_dbg_vel_cmd;    /* 目标转速 rad/s      */
+volatile float    dm_dbg_vel_now;    /* 实际转速 rad/s      */
+volatile float    dm_dbg_rate_cmd;   /* 目标转速 换算成 发/秒 */
+volatile float    dm_dbg_rate_now;   /* 实际转速 换算成 发/秒 */
+volatile float    dm_dbg_vel_err;    /* 速度误差 rad/s */
+volatile float    dm_dbg_tau_ff;     /* 积分给出的前馈力矩 N·m */
+volatile float    dm_dbg_vel_now;    /* 电机回传的实际转速 rad/s */
+volatile float    dm_dbg_pos_rad;    /* 输出轴角度 rad */
+volatile float    dm_dbg_tau_nm;     /* 输出轴力矩 N·m */
+volatile float    dm_dbg_temp_mos;   /* MOS 温度 */
+volatile float    dm_dbg_online;     /* 1 = 反馈新鲜 */
+volatile float    dm_dbg_state;      /* 电机状态位: bit0=使能, bit1=错误(看它判断有没有使能) */
+volatile uint32_t dm_dbg_rx_cnt;     /* 收到的反馈帧数, 应持续增长 */
+
+void ShootInit(void)
+{
+    DM4340_Init_Config_s cfg = {
+        .can_handle = &DM_LOADER_CAN,
+        .tx_id      = DM_LOADER_TX_ID,
+        .rx_id      = DM_LOADER_RX_ID,
+    };
+
+    loader_dm = DM4340Init(&cfg);
+    loader_last_enable_ms = (uint32_t)DWT_GetTimeline_ms();
+    loader_enabled        = 0u;
+    loader_vel_cmd        = 0.0f;
+    loader_vel_integ      = 0.0f;
+
+    /* 打弹指令/反馈: 云台每 5ms 发一帧 0x314, 底盘每 5ms 回一帧 0x313。
+     * daemon 10 拍 x 10ms = 100ms 收不到指令就判离线, 拨盘立即停。 */
+    CANComm_Init_Config_s comm = {
+        .can_config = {.can_handle = &hcan1,
+                       .tx_id = DM_LOADER_FB_TX_ID,
+                       .rx_id = DM_LOADER_CMD_RX_ID},
+        .recv_data_len = sizeof(Shoot_Ctrl_Cmd_s),
+        .send_data_len = sizeof(Shoot_Upload_Data_s),
+        .daemon_count  = 10,
+    };
+    shoot_can_comm = CANCommInit(&comm);
+
+    if (loader_dm == NULL)
+        LOGERROR("[shoot] DM4340 init FAILED");
+    else if (shoot_can_comm == NULL)
+        LOGERROR("[shoot] loader CANComm init FAILED");
+    else
+        LOGINFO("[shoot] DM4340 loader ready (burst from gimbal 0x314)");
+}
+
+void ShootTask(void)
+{
+    float dt;
+    float target = 0.0f;
+    unsigned int want;
+
+    if (loader_dm == NULL || shoot_can_comm == NULL)
+        return;
+
+    /* ---------- 1. 取云台下发的打弹指令 ---------- */
+    memset(&shoot_cmd_recv, 0, sizeof(shoot_cmd_recv));
+    if (CANCommIsOnline(shoot_can_comm))
+        memcpy(&shoot_cmd_recv, CANCommGet(shoot_can_comm), sizeof(shoot_cmd_recv));
+
+    /* 只有"遥控在线 + 云台没有急停"才允许拨盘动。 */
+    want = CANCommIsOnline(shoot_can_comm) &&
+           shoot_cmd_recv.shoot_mode != SHOOT_OFF;
+
+    /* ---------- 2. 使能 / 失能 ---------- */
+    if (want)
+    {
+        /* 使能是一次性命令: 上电顺序不对会丢, 收到第一帧反馈前每 200ms 补发。 */
+        if (!loader_enabled ||
+            (loader_dm->measure.rx_count == 0u &&
+             DWT_GetTimeline_ms() - (float)loader_last_enable_ms > 200.0f))
+        {
+            DM4340Enable(loader_dm);
+            loader_last_enable_ms = (uint32_t)DWT_GetTimeline_ms();
+        }
+        loader_enabled = 1u;
+    }
+    else if (loader_enabled)
+    {
+        DM4340Disable(loader_dm);
+        loader_enabled   = 0u;
+        loader_vel_cmd   = 0.0f;
+        loader_vel_integ = 0.0f;
+    }
+
+    /* ---------- 3. 目标转速: 连发 -> 按射频换算; 其它 -> 0 ---------- */
+    if (want && shoot_cmd_recv.load_mode == LOAD_BURSTFIRE &&
+        shoot_cmd_recv.shoot_rate > 0.0f)
+    {
+        /* 发/秒 -> 输出轴 rad/s: 每打一发拨盘转 2π/槽数 */
+        target = DM_LOADER_DIR * shoot_cmd_recv.shoot_rate *
+                 6.2831853f / (float)DM_LOADER_SLOTS;
+
+        if (target >  DM_LOADER_MAX_RAD_S) target =  DM_LOADER_MAX_RAD_S;
+        if (target < -DM_LOADER_MAX_RAD_S) target = -DM_LOADER_MAX_RAD_S;
+    }
+
+    /* ---------- 4. 斜坡(dt 由 DWT 计算, 与调用频率无关) ---------- */
+    {
+        static uint32_t dt_cnt;
+        float step;
+
+        dt = DWT_GetDeltaT(&dt_cnt);
+        if (dt <= 0.0f || dt > 0.05f) dt = 0.005f;
+
+        step = DM_LOADER_ACCEL * dt;
+        if (target > loader_vel_cmd + step)
+            loader_vel_cmd += step;
+        else if (target < loader_vel_cmd - step)
+            loader_vel_cmd -= step;
+        else
+            loader_vel_cmd = target;
+    }
+
+    /* ---------- 5. 输出: MIT 速度 + 积分前馈 ----------
+     * P: 用达妙 MIT 自带的 Kd(跑在电机内部, 频率远高于这里的 200Hz)
+     * I: 这里算, 输出当前馈力矩 —— 消掉负载(弹仓弹簧)造成的稳态掉速 */
+    if (loader_enabled)
+    {
+        float err = loader_vel_cmd - loader_dm->measure.velocity_rad_s;
+        float tau_ff;
+
+        if (loader_vel_cmd == 0.0f)
+        {
+            loader_vel_integ = 0.0f;   /* 不转就不积, 免得一启动就冲出去 */
+        }
+        else
+        {
+            loader_vel_integ += DM_LOADER_TEST_KI * err * dt;
+            if (loader_vel_integ >  DM_LOADER_TAU_FF_MAX) loader_vel_integ =  DM_LOADER_TAU_FF_MAX;
+            if (loader_vel_integ < -DM_LOADER_TAU_FF_MAX) loader_vel_integ = -DM_LOADER_TAU_FF_MAX;
+        }
+        tau_ff = loader_vel_integ;
+
+        /* 每拍都必须发 MIT 帧, 达妙电机超过 ~10ms 收不到帧会掉使能。 */
+        DM4340SetMIT(loader_dm, 0.0f, loader_vel_cmd, 0.0f, DM_LOADER_TEST_KD, tau_ff);
+
+        dm_dbg_vel_err = err;
+        dm_dbg_tau_ff  = tau_ff;
+    }
+
+    /* ---------- 6. 反馈给云台(0x313): 角度/转速/力矩 ---------- */
+    shoot_feedback_send.loader_angle   = loader_dm->measure.position_rad * RAD_2_DEGREE;
+    shoot_feedback_send.loader_speed   = loader_dm->measure.velocity_rad_s * RAD_2_DEGREE;
+    shoot_feedback_send.loader_current = loader_dm->measure.torque_nm;
+    CANCommSend(shoot_can_comm, (uint8_t *)&shoot_feedback_send);
+
+    /* ---------- 7. 调试变量(VarScope 直接加名字) ---------- */
+    dm_dbg_vel_cmd  = loader_vel_cmd;
+    dm_dbg_vel_now  = loader_dm->measure.velocity_rad_s;
+    dm_dbg_rate_cmd = loader_vel_cmd * (float)DM_LOADER_SLOTS / 6.2831853f;
+    dm_dbg_rate_now = loader_dm->measure.velocity_rad_s * (float)DM_LOADER_SLOTS / 6.2831853f;
+    dm_dbg_pos_rad  = loader_dm->measure.position_rad;
+    dm_dbg_tau_nm   = loader_dm->measure.torque_nm;
+    dm_dbg_temp_mos = loader_dm->measure.t_mos;
+    dm_dbg_state    = (float)loader_dm->measure.state;
+    dm_dbg_online   = (float)DM4340IsOnline(loader_dm);
+    dm_dbg_rx_cnt   = loader_dm->measure.rx_count;
+}
+
+#else /* ================= 下面是原来的 M3508 拨盘实现, 未改动 ================= */
+
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
 static DJIMotorInstance *loader; // 拨盘电机
 // static servo_instance *lid; 需要增加弹舱盖
@@ -237,3 +447,5 @@ void ShootTask()
     // 反馈数据,目前暂时没有要设定的反馈数据,后续可能增加应用离线监测以及卡弹反馈
     //PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
 }
+
+#endif /* SHOOT_USE_DM4340 */

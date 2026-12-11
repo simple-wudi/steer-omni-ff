@@ -130,4 +130,37 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle);
  */
 uint8_t RemoteControlIsOnline();
 
+/* 端口探测开关: 1 = 除遥控器自己用的串口外, 再在 USART3(C 板 DBUS 口 / PC11) 上抓一次包,
+ * 用来确认接收机到底插在哪个口上(只计数不解析, 不影响遥控器接收)。
+ * 注意: C 板 DBUS 口内部反相, 只吃 DBUS/SBUS 电平; 天地飞 i-BUS 是正相信号, 插上去解不出来。 */
+#ifndef RC_PROBE_USART3
+#define RC_PROBE_USART3 1
+#endif
+
+// Plain global monitor variables; valid after RemoteControlInit().
+extern volatile int16_t rc_right_x, rc_right_y, rc_left_x, rc_left_y, rc_dial;
+extern volatile unsigned int rc_switch_left, rc_switch_right, rc_online;
+/* rc_online 拆成两项判据: rc_dbg_received=收到过合法帧, rc_dbg_daemon=daemon 未超时 */
+extern volatile unsigned int rc_dbg_received, rc_dbg_daemon;
+
+// 接收链路诊断计数器, 判读方法见 remote_control.c 中的注释
+extern volatile uint32_t rc_uart_events, rc_last_recv_size, rc_last_bytes;
+extern volatile uint32_t rc_ibus_valid_frames, rc_ibus_bad_frames;
+#if RC_PROBE_USART3
+extern volatile uint32_t rc_probe3_events, rc_probe3_last_size, rc_probe3_last_bytes;
+extern volatile uint32_t rc_probe3_active, rc_probe3_cfg_rc;
+#endif
+
+/* 引脚电平采样: 不经过串口, 直接在 ChassisTask(200Hz) 里读 RX 引脚的输入电平。
+ * 即使串口一个字节都收不到(波特率/极性全错), 也能看出线上到底有没有电平跳变。 */
+extern volatile uint32_t rc_diag_heartbeat;  // 每拍 +1: 这个数不涨说明跑的不是这一版固件
+extern volatile uint32_t rc_pin_samples;     // 采样总次数
+extern volatile uint32_t rc_pin_pb7_high;    // PB7  = USART1_RX(当前遥控器用的口) 采到高的次数
+extern volatile uint32_t rc_pin_pc11_high;   // PC11 = USART3_RX(C 板 DBUS 口) 采到高的次数
+
+/**
+ * @brief 采样两路 RX 引脚电平, 由 ChassisTask 每个周期调用(200Hz)
+ */
+void RemoteControlPinProbe(void);
+
 #endif

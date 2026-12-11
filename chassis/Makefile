@@ -137,6 +137,8 @@ modules/motor/N630/n630.c \
 modules/motor/HTmotor/HT04.c \
 modules/motor/LKmotor/LK9025.c \
 modules/motor/DMmotor/dmmotor.c \
+modules/motor/DMmotor/dm4340.c \
+modules/motor/DMmotor/dm4310.c \
 modules/motor/step_motor/step_motor.c \
 modules/motor/servo_motor/servo_motor.c \
 modules/motor/motor_task.c \
@@ -157,10 +159,10 @@ application/gimbal/gimbal.c \
 application/chassis/chassis.c \
 application/chassis/steering.c \
 application/chassis/chassis_swerve.c \
-application/chassis/chassis_feedforward.c \
+application/chassis/yaw_reference.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
-application/robot.c \
+application/chassis/chassis_runtime.c \
 Src/sysmem.c \
 Src/syscalls.c
 
@@ -358,6 +360,8 @@ clean:
 #######################################
 download_dap:
 	"$(OPENOCD)" -f openocd_dap.cfg -c init -c "reset halt" -c "flash write_image erase $(BUILD_DIR)/$(TARGET).bin 0x08000000" -c reset -c shutdown
+download_stlink:
+	"$(OPENOCD)" -f openocd_stlink.cfg -c "program $(BUILD_DIR)/$(TARGET).bin 0x08000000 verify reset exit"
 download_jlink:
 	JFlash -openprj'stm32.jflash' -open'$(BUILD_DIR)/$(TARGET).hex',0x8000000 -auto -startapp -exit
 

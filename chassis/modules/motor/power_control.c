@@ -28,6 +28,12 @@ static float power_speed_rpm[DJI_MOTOR_CNT];                          // 电机�
 
 static float chassis_aux_power = 0.0f;                 /* 转向电机占用的功率(W) */
 
+/* ---- 调试直通: 1 = 跳过功率预算/限幅, 按 PID 期望电流原样下发 ----
+ * 只在排查机械/标定问题时打开: 此时功率环、能量环、转向功率记账全都不起作用,
+ * 车会按 PID 输出全力跑, 有烧电调/超功率的风险, 标定完必须改回 0。 */
+volatile uint8_t power_control_bypass = 0;
+volatile float chassis_power_bypass = 0.0f;
+
 /* ---- 能量环 + 错误状态机（移植自 ENTERPRIZE） ---- */
 static PowerManagerState_s chassis_pm;                  /* 裁判上限 / 能量环 / 错误位 */
 static uint8_t power_pm_inited = 0;
@@ -440,6 +446,11 @@ void PowerControl()
     if (drive_budget < 0.0f)
         drive_budget = 0.0f;
 
+    /* 调试直通: 预算拉到无穷大 → 下面 PowerCalcUniformScale 必然返回 1.0,
+     * 电流按 PID 期望原样下发, 不受限幅影响。 */
+    if (power_control_bypass)
+        drive_budget = 1.0e6f;
+
     /* ---- 4. 统一比例限幅 ----
      * 两只驱动轮乘同一个系数，电流比 = PID 期望比 → 轮速比不变 → 不产生额外横摆力矩。
      * 这是半舵"不打滑"的核心：功率限幅只改变加速度大小，不改变航向。 */
@@ -530,6 +541,7 @@ void PowerControl()
     }
 
     chassis_power_scale = scale;
+    chassis_power_bypass = power_control_bypass ? 1.0f : 0.0f;
     chassis_power_budget = drive_budget;
     chassis_power_aux = chassis_aux_power;
     chassis_power_limit_now = chassis_pm.max_power;

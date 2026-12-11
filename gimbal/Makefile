@@ -119,6 +119,7 @@ bsp/log/bsp_log.c \
 bsp/flash/bsp_flash.c \
 bsp/bsp_tools.c \
 modules/algorithm/controller.c \
+modules/algorithm/smc.c \
 modules/algorithm/kalman_filter.c \
 modules/algorithm/QuaternionEKF.c \
 modules/algorithm/crc8.c \
@@ -140,6 +141,7 @@ modules/motor/N630/n630.c \
 modules/motor/HTmotor/HT04.c \
 modules/motor/LKmotor/LK9025.c \
 modules/motor/DMmotor/dmmotor.c \
+modules/motor/DMmotor/dm4310.c \
 modules/motor/step_motor/step_motor.c \
 modules/motor/servo_motor/servo_motor.c \
 modules/motor/motor_task.c \
@@ -156,6 +158,7 @@ modules/message_center/message_center.c \
 modules/daemon/daemon.c \
 modules/alarm/buzzer.c \
 application/gimbal/gimbal.c \
+application/gimbal/folding.c \
 application/chassis/chassis.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
