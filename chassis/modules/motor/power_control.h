@@ -63,4 +63,12 @@ extern volatile float chassis_power_error_flags;   /**< PM_ERR_* 位组合 */
 extern volatile float chassis_power_buffer;        /**< 缓冲能量(J) */
 extern volatile float chassis_power_user_limit;    /**< 用户设定上限(W) */
 
+/**
+ * @brief 功率限幅直通开关(调试用, 默认 0)
+ * @note 置 1 后跳过预算计算与统一限幅, 电流按 PID 期望原样下发;
+ *       只在排查机械标定问题时短时打开, 打开期间没有过功率保护。
+ */
+extern volatile uint8_t power_control_bypass;
+extern volatile float chassis_power_bypass;        /**< 1 = 直通中(便于 VarScope 看状态) */
+
 #endif

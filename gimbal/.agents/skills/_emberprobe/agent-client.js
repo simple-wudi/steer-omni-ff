@@ -2,6 +2,7 @@
 const path = require("path");
 const http = require("http");
 const { locate } = require("./bridge-locator");
+const { DEFAULT_IMAGE_START_AND_STATE_TIMEOUT_MS } = require("./debug-timeouts");
 
 // Skill root that issued the call (.agents/skills or a custom copy), so the extension can check that copy's integrity.
 const SKILL_ROOT = path.resolve(__dirname, "..");
@@ -306,8 +307,29 @@ const DIAGNOSTICS = {
     ],
     WRITE_NOT_ALLOWED: [
         "write_safety",
-        "目标地址不在 ELF 的可写 RAM 段（.data/.bss）内，EmberProbe 拒绝写入。",
-        ["确认变量是 RAM 中的全局变量，而非 const/Flash 数据或外设寄存器。"],
+        "目标不可写入：可能不在可写 RAM（.data/.bss 或 linker heap-stack）内，或是 const、指针本体、容器内部字段、越界元素、只读键/集合或位域。",
+        [
+            "确认目标是可变的非 const 标量成员或容器可写元素（map 仅允许写 .second，set/字符串/指针本体只读）。",
+            "裸指针与动态成员需通过 -> 或 .value 显式解引用到可写 RAM 中的标量叶子。"
+        ],
+        false
+    ],
+    WRITE_TARGET_CHANGED: [
+        "write_safety",
+        "动态写入目标的指针/容器描述符、目标世代或连接状态在规划与执行之间发生变化，EmberProbe 已中止以防写错地址。",
+        [
+            "检查 details.written、details.writtenItems 与 details.resultUnknown 核对目标内存是否已部分改动。",
+            "请先重新读取变量当前值再决定是否重试，并重新请求写入计划，不要复用旧的 confirmationId。"
+        ],
+        false
+    ],
+    LIVE_WRITE_BUDGET_EXCEEDED: [
+        "write_safety",
+        "动态写入前后的描述符校验次数、字节数或事务时间超出单批安全预算。",
+        [
+            "减少单次写入的变量数量或缩短深层链表/多容器路径，拆分为多批小请求。",
+            "在调试暂停态或较低总线负载下重试，避免超时。"
+        ],
         false
     ],
     WRITE_TYPE_UNKNOWN: [
@@ -398,6 +420,13 @@ const DIAGNOSTICS = {
         ["openocdPath 等安全敏感配置请在 VS Code 设置或 EmberProbe 侧边栏中由用户修改。"],
         false
     ],
+    CONFIG_UPDATE_CANCELLED: [
+        "cancelled",
+        "调用取消或工作区变化，设置未开始保存。",
+        ["用 {{config}} 核对当前设置。"],
+        false
+    ],
+    CONFIG_UPDATE_STALE: ["configuration", "待保存的设置在确认期间被修改。", ["用 {{config}} 查看当前值。"], false],
     FAULT_READ_FAILED: [
         "target_connection",
         "未能读取到故障寄存器。",
@@ -644,6 +673,8 @@ const READ_ONLY_METHODS = new Set([
     "config.get",
     "probe.list",
     "elf.analyze",
+    "memory.source.get",
+    "svd.list",
     "debug.status",
     "debug.inspect",
     "rtos.status",
@@ -653,7 +684,9 @@ const READ_ONLY_METHODS = new Set([
     "debug.evaluate",
     "memory.read",
     "variables.list",
-    "watch.list"
+    "watch.list",
+    "chart.panels.list",
+    "chart.history.status"
 ]);
 
 // Observation methods do not change the target, workspace or extension state, but may touch hardware or install a USB
@@ -661,6 +694,9 @@ const READ_ONLY_METHODS = new Set([
 // sets.
 const OBSERVATION_METHODS = new Set([
     ...READ_ONLY_METHODS,
+    "project.discover",
+    "openocd.check",
+    "probe.scan.targets",
     "cubemx.detect",
     "cubemx.status",
     "chip.read",
@@ -699,6 +735,8 @@ const DRIVER_SETUP_METHODS = new Set([
 const STATUS_QUERY_FOR = {
     "rtt.start": "rtt.status",
     "rtt.stop": "rtt.status",
+    "rtt.configure": "rtt.status",
+    "rtt.record": "rtt.status",
     "rtt.write": "rtt.read",
     "chip.read": "probe.list",
     "fault.read": "probe.list",
@@ -708,11 +746,18 @@ const STATUS_QUERY_FOR = {
     "variables.exportCsv": "probe.list",
     "cubemx.execute": "cubemx.inspect",
     "config.set": "config.get",
+    "probe.select": "probe.list",
+    "probe.scan.targets": "probe.list",
+    "svd.bind": "svd.list",
+    "svd.download": "svd.list",
+    "memory.source.set": "memory.source.get",
     "debug.start": "debug.status",
     "debug.control": "debug.status",
     "target.control": "chip.read",
     "watch.add": "watch.list",
     "watch.remove": "watch.list",
+    "chart.history.clear": "chart.history.status",
+    "sampling.configure": "sampling.status",
     "debug.breakpoints.update": "debug.breakpoints.list",
     "peripherals.write": "peripherals.read",
     "variables.write": "variables.read"
@@ -860,7 +905,7 @@ function channelHeaders(channel) {
     return headers;
 }
 
-function send(located, channel, method, params, budget) {
+function send(located, channel, method, params, budget, signal) {
     const info = located.descriptor;
     const body = Buffer.from(JSON.stringify({ method, params: params || {} }));
     const startedAt = Date.now();
@@ -877,7 +922,8 @@ function send(located, channel, method, params, budget) {
                     "Content-Length": body.length,
                     ...channelHeaders(channel)
                 },
-                timeout: budget
+                timeout: budget,
+                signal
             },
             (response) => {
                 const chunks = [];
@@ -919,22 +965,22 @@ function send(located, channel, method, params, budget) {
 // Timeout errors report the effective (clamped) timeout budget and start time so agents can judge elapsed time and
 // recovery.
 function requestBudget(method, timeoutMs) {
-    return Math.max(
-        1000,
-        Math.min(2147483647, Number(timeoutMs) || (DRIVER_SETUP_METHODS.has(method) ? 360000 : 20000))
-    );
+    let defaultMs = DRIVER_SETUP_METHODS.has(method) ? 360000 : 20000;
+    if (method === "config.set") defaultMs = 120000;
+    if (method === "debug.start") defaultMs += DEFAULT_IMAGE_START_AND_STATE_TIMEOUT_MS;
+    return Math.max(1000, Math.min(2147483647, Number(timeoutMs) || defaultMs));
 }
 
 // Makes one Bridge call through the locator; channel describes the caller (skill script or MCP server). If a registry
 // entry refuses the connection (its window is closing) the request never arrived, so retrying the next matching
 // instance is safe.
-async function callVia(channel, workspace, method, params, timeoutMs) {
+async function callVia(channel, workspace, method, params, timeoutMs, signal) {
     const budget = requestBudget(method, timeoutMs);
     const exclude = new Set();
     for (;;) {
         const located = locate(workspace, { exclude, instance: channel.instance });
         try {
-            const result = await send(located, channel, method, params, budget);
+            const result = await send(located, channel, method, params, budget, signal);
             if (located.secondaryRoot && result && typeof result === "object" && !Array.isArray(result))
                 return { ...result, bridge: { workspace: located.primaryWorkspace, notice: "BRIDGE_SECONDARY_ROOT" } };
             return result;

@@ -120,6 +120,27 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
     return instance;
 }
 
+/* Yaw CAN1/0x001 diagnostic snapshots; updated only on failure. */
+volatile unsigned int yaw_debug_can_fail_reason;
+volatile unsigned int yaw_debug_can_timeout_count, yaw_debug_can_add_fail_count;
+volatile unsigned int yaw_debug_can_fail_esr, yaw_debug_can_fail_tsr;
+volatile unsigned int yaw_debug_can_fail_error, yaw_debug_can_fail_free;
+
+static void CANSaveYawFailure(CANInstance *instance, unsigned int reason)
+{
+    if (instance->can_handle != &hcan1 || instance->tx_id != 0x001)
+        return;
+    yaw_debug_can_fail_esr = instance->can_handle->Instance->ESR;
+    yaw_debug_can_fail_tsr = instance->can_handle->Instance->TSR;
+    yaw_debug_can_fail_error = HAL_CAN_GetError(instance->can_handle);
+    yaw_debug_can_fail_free = HAL_CAN_GetTxMailboxesFreeLevel(instance->can_handle);
+    if (reason == 1)
+        ++yaw_debug_can_timeout_count;
+    else
+        ++yaw_debug_can_add_fail_count;
+    yaw_debug_can_fail_reason = reason;
+}
+
 uint8_t CANTransmit(CANInstance *_instance, float timeout)
 {
     static uint32_t busy_count;
@@ -134,6 +155,7 @@ uint8_t CANTransmit(CANInstance *_instance, float timeout)
     {
         if (DWT_GetTimeline_ms() - dwt_start > timeout)
         {
+            CANSaveYawFailure(_instance, 1);
             LOGWARNING("[bsp_can] CAN MAILbox full! failed to add msg to mailbox. Cnt [%d]", busy_count);
             busy_count++;
             return 0;
@@ -143,6 +165,7 @@ uint8_t CANTransmit(CANInstance *_instance, float timeout)
     wait_time = DWT_GetTimeline_ms() - dwt_start;
     if (HAL_CAN_AddTxMessage(_instance->can_handle, &_instance->txconf, _instance->tx_buff, &_instance->tx_mailbox))
     {
+        CANSaveYawFailure(_instance, 2);
         LOGWARNING("[bsp_can] CAN bus BUS! cnt:%d", busy_count);
         busy_count++;
         return 0;
@@ -158,6 +181,9 @@ void CANSetDLC(CANInstance *_instance, uint8_t length)
     _instance->txconf.DLC = length;
 }
 
+/* CAN 接收诊断：证明每个 CAN 到底有没有帧进来（不依赖 ID 匹配）。 */
+volatile unsigned int can1_rx_count, can2_rx_count;
+
 static void CANFIFOxCallback(CAN_HandleTypeDef *_hcan, uint32_t fifox)
 {
     static CAN_RxHeaderTypeDef rxconf;
@@ -166,6 +192,7 @@ static void CANFIFOxCallback(CAN_HandleTypeDef *_hcan, uint32_t fifox)
     while (HAL_CAN_GetRxFifoFillLevel(_hcan, fifox))
     {
         HAL_CAN_GetRxMessage(_hcan, fifox, &rxconf, can_rx_buff);
+        if (_hcan == &hcan1) ++can1_rx_count; else ++can2_rx_count;
 
         if (_hcan == &hcan1 && rxconf.IDE == CAN_ID_EXT)
         {

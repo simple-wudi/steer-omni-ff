@@ -8,6 +8,166 @@
 #include "general_def.h"
 #include "can_comm.h"
 
+/* ======================================================================
+ * 打弹用哪套电机:
+ *   1 = DM4340(达妙, MIT 模式) —— 上电低速恒转, 用于临时验证
+ *   0 = 原来的 M3508 拨盘(走 CANComm 0x314, 需要云台板转发指令)
+ * ====================================================================== */
+#define SHOOT_USE_DM4340    1
+
+#if SHOOT_USE_DM4340
+
+#include "dm4340.h"
+#include "bsp_log.h"
+
+/* ---- 拨盘参数: 改这里 ---- */
+#define DM_LOADER_SLOTS      (NUM_PER_CIRCLE)   /* 弹槽数(robot_def.h 里 = 10) */
+#define DM_LOADER_RATE_BPS   (0.0f)             /* 先设为 0: 只使能/保持零速, 验证反馈 */
+
+#define DM_LOADER_CAN        hcan2      /* 挂在底盘 CAN2 */
+#define DM_LOADER_TX_ID      (0x002u)   /* 电机 CAN ID            */
+#define DM_LOADER_RX_ID      (0x012u)   /* MASTER ID(反馈帧)      */
+
+#define DM_LOADER_TEST_VEL   (DM_LOADER_RATE_BPS * 6.2831853f / (float)DM_LOADER_SLOTS)
+                                    /* 目标转速 rad/s(输出轴)。5 发/秒 @10 槽 = π ≈ 3.14 rad/s = 180°/s */
+#define DM_LOADER_TEST_KD    (4.5f)     /* 内置速度阻尼(相当于 P), 上限 5 —— 调高更"咬得住"转速 */
+#define DM_LOADER_TEST_KI    (2.0f)     /* 软件积分(消掉稳态掉速), 0 = 关掉 */
+#define DM_LOADER_TAU_FF_MAX (3.0f)     /* 积分前馈力矩上限 N·m, 卡弹时最多顶这么大 */
+#define DM_LOADER_START_MS   (0.0f)     /* 上电立即开始 */
+#define DM_LOADER_RAMP_MS    (1000.0f)  /* 1s 内加到目标转速 */
+
+static DM4340Instance *loader_dm;
+static float loader_t0;
+static uint32_t loader_last_enable_ms;
+static uint8_t  loader_alive_once;   /* 是否曾经收到过反馈 */
+static float    loader_vel_integ;    /* 速度环积分项(输出为前馈力矩 N·m) */
+
+/* VarScope / 调试器里直接加名字就能看 */
+volatile float    dm_dbg_vel_cmd;    /* 目标转速 rad/s      */
+volatile float    dm_dbg_vel_now;    /* 实际转速 rad/s      */
+volatile float    dm_dbg_rate_cmd;   /* 目标转速 换算成 发/秒 */
+volatile float    dm_dbg_rate_now;   /* 实际转速 换算成 发/秒 */
+volatile float    dm_dbg_vel_err;    /* 速度误差 rad/s */
+volatile float    dm_dbg_tau_ff;     /* 积分给出的前馈力矩 N·m */
+volatile float    dm_dbg_vel_now;    /* 电机回传的实际转速 rad/s */
+volatile float    dm_dbg_pos_rad;    /* 输出轴角度 rad */
+volatile float    dm_dbg_tau_nm;     /* 输出轴力矩 N·m */
+volatile float    dm_dbg_temp_mos;   /* MOS 温度 */
+volatile float    dm_dbg_online;     /* 1 = 反馈新鲜 */
+volatile float    dm_dbg_state;      /* 电机状态位: bit0=使能, bit1=错误(看它判断有没有使能) */
+volatile uint32_t dm_dbg_rx_cnt;     /* 收到的反馈帧数, 应持续增长 */
+
+void ShootInit(void)
+{
+    DM4340_Init_Config_s cfg = {
+        .can_handle = &DM_LOADER_CAN,
+        .tx_id      = DM_LOADER_TX_ID,
+        .rx_id      = DM_LOADER_RX_ID,
+    };
+
+    loader_dm = DM4340Init(&cfg);
+    loader_t0            = DWT_GetTimeline_ms();
+    loader_last_enable_ms = loader_t0;
+    loader_alive_once     = 0u;
+
+    if (loader_dm == NULL)
+        LOGERROR("[shoot] DM4340 init FAILED");
+    else
+        LOGINFO("[shoot] DM4340 loader ready (slow spin test)");
+}
+
+void ShootTask(void)
+{
+    float t;
+    float k;
+    float vel_cmd;
+    float now;
+
+    if (loader_dm == NULL) return;
+
+    /* ---- 还没收到过反馈: 每 200ms 补发一次"使能" ----
+     * 达妙电机的使能是一次性命令, 上电顺序不对(或电机比板子晚上电)就会丢,
+     * 表现就是"代码在发帧, 但电机一动不动、LED 闪红灯"。
+     * 这里一直补到收到第一帧反馈为止。 */
+    if (loader_dm->measure.rx_count == 0u)
+    {
+        now = DWT_GetTimeline_ms();
+        if (now - loader_last_enable_ms > 200.0f)
+        {
+            DM4340Enable(loader_dm);
+            loader_last_enable_ms = (uint32_t)now;
+        }
+    }
+    else if (loader_alive_once == 0u)
+    {
+        /* 第一次真的收到反馈才算"上线", 从现在开始计时做斜坡, 避免接通的瞬间猛转 */
+        loader_alive_once = 1u;
+        loader_t0 = DWT_GetTimeline_ms();
+    }
+
+    t = DWT_GetTimeline_ms() - loader_t0;
+
+    if (t < DM_LOADER_START_MS)
+    {
+        /* 静置期也必须每拍发帧: 达妙电机超过 ~10ms 收不到帧就会掉使能 */
+        vel_cmd = 0.0f;
+    }
+    else
+    {
+        k = (t - DM_LOADER_START_MS) / DM_LOADER_RAMP_MS;
+        if (k > 1.0f) k = 1.0f;
+        vel_cmd = DM_LOADER_TEST_VEL * k;
+    }
+
+    /* ---- 速度环 ----
+     * P: 用达妙 MIT 自带的 Kd(跑在电机内部, 频率远高于这里的 200Hz)
+     * I: 我这里算, 输出当成前馈力矩 τ_ff 发下去 —— 用来消掉负载造成的稳态掉速
+     *    (只有 P 的话, 卡着弹仓弹簧时会一直比目标慢) */
+    {
+        static uint32_t dt_cnt;
+        float dt  = DWT_GetDeltaT(&dt_cnt);
+        float err;
+        float tau_ff;
+
+        if (dt <= 0.0f || dt > 0.05f) dt = 0.005f;
+
+        err = vel_cmd - loader_dm->measure.velocity_rad_s;
+
+        if (vel_cmd <= 0.0f)
+        {
+            loader_vel_integ = 0.0f;   /* 没在转就别积, 免得一启动就冲出去 */
+        }
+        else
+        {
+            loader_vel_integ += DM_LOADER_TEST_KI * err * dt;
+
+            if (loader_vel_integ >  DM_LOADER_TAU_FF_MAX) loader_vel_integ =  DM_LOADER_TAU_FF_MAX;
+            if (loader_vel_integ < -DM_LOADER_TAU_FF_MAX) loader_vel_integ = -DM_LOADER_TAU_FF_MAX;
+        }
+
+        tau_ff = loader_vel_integ;
+
+        DM4340SetMIT(loader_dm, 0.0f, vel_cmd, 0.0f, DM_LOADER_TEST_KD, tau_ff);
+
+        dm_dbg_vel_err = err;
+        dm_dbg_tau_ff  = tau_ff;
+    }
+
+    dm_dbg_vel_cmd  = vel_cmd;
+    dm_dbg_vel_now  = loader_dm->measure.velocity_rad_s;
+    /* 把 rad/s 换算成"发/秒": 发/秒 = 角速度 / (2π/槽数) */
+    dm_dbg_rate_cmd = vel_cmd * (float)DM_LOADER_SLOTS / 6.2831853f;
+    dm_dbg_rate_now = loader_dm->measure.velocity_rad_s * (float)DM_LOADER_SLOTS / 6.2831853f;
+    dm_dbg_pos_rad  = loader_dm->measure.position_rad;
+    dm_dbg_tau_nm   = loader_dm->measure.torque_nm;
+    dm_dbg_temp_mos = loader_dm->measure.t_mos;
+    dm_dbg_state    = (float)loader_dm->measure.state;
+    dm_dbg_online   = (float)DM4340IsOnline(loader_dm);
+    dm_dbg_rx_cnt   = loader_dm->measure.rx_count;
+}
+
+#else /* ================= 下面是原来的 M3508 拨盘实现, 未改动 ================= */
+
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
 static DJIMotorInstance *loader; // 拨盘电机
 // static servo_instance *lid; 需要增加弹舱盖
@@ -237,3 +397,5 @@ void ShootTask()
     // 反馈数据,目前暂时没有要设定的反馈数据,后续可能增加应用离线监测以及卡弹反馈
     //PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
 }
+
+#endif /* SHOOT_USE_DM4340 */

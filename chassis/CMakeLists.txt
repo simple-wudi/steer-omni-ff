@@ -24,16 +24,18 @@ set(CMAKE_BUILD_TYPE Debug) # Debug Release RelWithDebInfo MinSizeRel
 # board specific settings, arch/fpu/instruction
 set(MCU_FLAGS -mcpu=cortex-m4 -mthumb -mthumb-interwork -mfloat-abi=hard -mfpu=fpv4-sp-d16)
 set(LINKER_SCRIPT "${CMAKE_SOURCE_DIR}/STM32F407IGHx_FLASH.ld") # 指定链接脚本
-set(DSP_NAME "libCMSISDSP.a") # 指定DSP库名称
-link_directories(${CMAKE_SOURCE_DIR}/Middlewares/ST/ARM/DSP/Lib)
+# Keep the DSP archive path relative in the linker response file. Windows GNU
+# ld can misread non-ASCII paths passed through that file.
+set(DSP_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/libCMSISDSP.a")
+configure_file("Middlewares/ST/ARM/DSP/Lib/libCMSISDSP.a" "${DSP_LIBRARY}" COPYONLY)
 
 # Generic compiler settings for optimization and basic link lib
 add_compile_options(-pipe ${MCU_FLAGS} -Wall -fmessage-length=0 # basic options
                     -ffunction-sections -fdata-sections -fno-common # optimize options 
                     )
 add_link_options(-pipe ${MCU_FLAGS} -T${LINKER_SCRIPT} -Wl,--no-warn-rwx-segments # close RWX warning
-                 -lm -lc -lnosys # lib options
-                 -Wl,--gc-sections -flto -specs=nano.specs -specs=nosys.specs # optimize options
+                 -lm -lc # lib options
+                 -Wl,--gc-sections -flto -specs=nano.specs # optimize options
                  -Wl,-Map=${PROJECT_BINARY_DIR}/${PROJECT_NAME}.map -Wl,--cref -Wl,--print-memory-usage # map options
                  ) # if your executable is too large , try option '-s' to strip symbols
 
@@ -76,6 +78,8 @@ file(GLOB_RECURSE SOURCES
     "modules/*.c"
     "application/*.c"
 )
+# The half-swerve runtime supplies RobotInit; keep the full robot source for reuse.
+list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/application/robot.c")
 
 # 汇编文件路径
 # ENABLE_LANGUAGE(ASM)
@@ -88,10 +92,10 @@ set_source_files_properties(${ASM_SOURCES} PROPERTIES COMPILE_FLAGS "-x assemble
 # Build types
 if ("${CMAKE_BUILD_TYPE}" STREQUAL "Release")
     message(STATUS "Maximum optimization for speed")
-    add_compile_options(-Ofast)
+    add_compile_options(-O3)
 elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
     message(STATUS "Maximum optimization for speed, debug info included")
-    add_compile_options(-Ofast -g)
+    add_compile_options(-O3 -g)
 elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "MinSizeRel")
     message(STATUS "Maximum optimization for size")
     add_compile_options(-Os)
@@ -105,12 +109,12 @@ endif ()
 # Keep the CMake target name extension-free so IDE analyzers do not append ".elf" twice.
 add_executable(${PROJECT_NAME}  ${SOURCES} ${ASM_SOURCES} ${LINKER_SCRIPT})
 set_target_properties(${PROJECT_NAME} PROPERTIES SUFFIX ".elf")
-target_link_libraries(${PROJECT_NAME} ${DSP_NAME} m) # link DSP lib and math lib
+target_link_libraries(${PROJECT_NAME} "${DSP_LIBRARY}" m)
 
 add_custom_command(
     TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -Oihex $<TARGET_FILE:${PROJECT_NAME}> ${PROJECT_BINARY_DIR}/${PROJECT_NAME}.hex
-    COMMAND ${CMAKE_OBJCOPY} -Obinary $<TARGET_FILE:${PROJECT_NAME}> ${PROJECT_BINARY_DIR}/${PROJECT_NAME}.bin
+    COMMAND ${CMAKE_OBJCOPY} -Oihex $<TARGET_FILE_NAME:${PROJECT_NAME}> ${PROJECT_NAME}.hex
+    COMMAND ${CMAKE_OBJCOPY} -Obinary $<TARGET_FILE_NAME:${PROJECT_NAME}> ${PROJECT_NAME}.bin
     COMMENT "Building hex & bin file; executable size:"
     COMMAND ${SIZE} ${PROJECT_NAME}.elf
   )

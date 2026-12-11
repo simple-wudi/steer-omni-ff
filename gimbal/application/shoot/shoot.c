@@ -33,6 +33,9 @@ volatile float friction_r_current = 0.0f;        // 右摩擦轮实际电流
 volatile float friction_l_temp = 0.0f;           // 左摩擦轮温度(判断是否堵转发热)
 volatile float friction_r_temp = 0.0f;           // 右摩擦轮温度
 volatile float friction_target_speed_abs = 0.0f; // 当前目标转速参?
+/* 摩擦轮低速测试：1=用 friction_test_speed_abs 覆盖弹速档位；0=正常弹速 */
+volatile uint8_t friction_test_enable = 1;
+volatile float friction_test_speed_abs = 3000.0f;
 /* ---- [新增] 单发延迟测量结果(?1kHz ?ShootLatencyDetect 更新,见文件末? ---- */
 volatile float   dbg_lat_ms   = -1.0f;           // 指令 -> 过弹 延迟(ms)
 volatile float   dbg_lat_drop = 0.0f;            // 该次撞击的掉速幅?转子??
@@ -446,6 +449,9 @@ void ShootTask()
         }
 
         // ---- ?直接下发目标转?前馈已移?速度环为?PI) ----
+        if (friction_test_enable)
+            friction_target_speed_abs = friction_test_speed_abs;
+
         DJIMotorSetRef(friction_l, friction_target_speed_abs);
         DJIMotorSetRef(friction_r, friction_target_speed_abs);
     }

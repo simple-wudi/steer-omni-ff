@@ -110,6 +110,14 @@ typedef enum
     N630,
 } Motor_Type_e;
 
+/* GM6020 控制方式: 电压(0x1FF/0x2FF)或电流(0x1FE/0x2FE)。
+ * DJI 协议里同一只 6020 会根据 CAN ID 走不同控制模式, 量纲差约 5 倍。 */
+typedef enum
+{
+    GM6020_VOLTAGE_CONTROL = 0, /* 0x1FF(id1-4) / 0x2FF(id5-8), ±25000 ≈ ±24V */
+    GM6020_CURRENT_CONTROL = 1, /* 0x1FE(id1-4) / 0x2FE(id5-8), ±16384 ≈ ±3A  */
+} GM6020_Control_Mode_e;
+
 /**
  * @brief 电机控制器初始化结构体,包括三环PID的配置以及两个反馈数据来源指针
  *        如果不需要某个控制环,可以不设置对应的pid config
@@ -134,6 +142,7 @@ typedef struct
     Motor_Controller_Init_s controller_param_init_config;
     Motor_Control_Setting_s controller_setting_init_config;
     Motor_Type_e motor_type;
+    GM6020_Control_Mode_e gm6020_control_mode; /* 仅 GM6020 有效, 电压/电流控制选择 */
     CAN_Init_Config_s can_init_config;
 } Motor_Init_Config_s;
 

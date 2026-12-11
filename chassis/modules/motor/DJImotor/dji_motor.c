@@ -42,7 +42,7 @@ static uint8_t sender_enable_flag[10] = {0};
  * @brief 根据电调/拨码开关上的ID,根据说明书的默认id分配方式计算发送ID和接收ID,
  *        并对电机进行分组以便处理多电机控制命令
  */
-static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *config)
+static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *config, GM6020_Control_Mode_e ctrl_mode)
 {
     uint8_t motor_id = config->tx_id - 1; // 下标从零开始,先减一方便赋值
     uint8_t motor_send_num;
@@ -83,15 +83,37 @@ static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *conf
         break;
 
     case GM6020:
-        if (motor_id < 4)
+        /* GM6020 控制模式由 CAN ID 决定:
+         *   电压控制: 0x1FF(id1-4, group 0/3) / 0x2FF(id5-8, group 2/5)
+         *   电流控制: 0x1FE(id1-4, group 6/7) / 0x2FE(id5-8, group 8/9)
+         * 由 config->gm6020_control_mode 选择。 */
+        if (ctrl_mode == GM6020_CURRENT_CONTROL)
         {
-            motor_send_num = motor_id;
-            motor_grouping = config->can_handle == &hcan1 ? 0 : 3;
+            /* 电流控制 */
+            if (motor_id < 4)
+            {
+                motor_send_num = motor_id;
+                motor_grouping = config->can_handle == &hcan1 ? 6 : 7; /* 0x1FE 电流 */
+            }
+            else
+            {
+                motor_send_num = motor_id - 4;
+                motor_grouping = config->can_handle == &hcan1 ? 8 : 9; /* 0x2FE 电流 */
+            }
         }
         else
         {
-            motor_send_num = motor_id - 4;
-            motor_grouping = config->can_handle == &hcan1 ? 8 : 9;
+            /* 电压控制(默认) */
+            if (motor_id < 4)
+            {
+                motor_send_num = motor_id;
+                motor_grouping = config->can_handle == &hcan1 ? 0 : 3; /* 0x1FF 电压 */
+            }
+            else
+            {
+                motor_send_num = motor_id - 4;
+                motor_grouping = config->can_handle == &hcan1 ? 2 : 5; /* 0x2FF 电压 */
+            }
         }
 
         config->rx_id = 0x204 + motor_id + 1;   // 把ID+1,进行分组设置
@@ -180,7 +202,7 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
     // 后续增加电机前馈控制器(速度和电流)
 
     // 电机分组,因为至多4个电机可以共用一帧CAN控制报文
-    MotorSenderGrouping(instance, &config->can_init_config);
+    MotorSenderGrouping(instance, &config->can_init_config, config->gm6020_control_mode);
 
     // 注册电机到CAN总线
     config->can_init_config.can_module_callback = DecodeDJIMotor; // set callback

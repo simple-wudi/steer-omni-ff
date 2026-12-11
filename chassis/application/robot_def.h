@@ -19,36 +19,10 @@
 #define CHASSIS_USE_N630_VESC 0 //1为底盘用N630
 #define CHASSIS_TYPE 2 //0为全向轮底盘，1为麦克纳姆轮底盘，2为半舵底盘(2舵轮+全向支撑轮)
 
-/* ====================== 半舵底盘改造(进行中) ==========================
- * 解算模块已就位: application/chassis/steering.c / steering.h
- *    - 纯 C99, 不 include HAL/RTOS/电机, 可以拿到电脑上单独编译自检;
- *    - 所有机械参数(轮位/零位/驱动方向/轮径/减速比)和限幅参数都在
- *      steering.h 顶部的 SWERVE_* 宏里, 标定方法也写在那里;
- *    - 自检程序: chassis/selftest/steering_selftest.c
- *      在 chassis/selftest 下执行:
- *        gcc -std=c99 -Wall -Wextra -I../application/chassis \
- *            steering_selftest.c ../application/chassis/steering.c -o t -lm && ./t
- *
- * ★ 现在 CHASSIS_TYPE = 2, 底盘走半舵分支:
- *   - 4 轮全向/麦轮的代码原样保留在 chassis.c 的 #else 里, 把 CHASSIS_TYPE 改回 0 就退回全向轮;
- *   - 半舵的电机注册与下发在 chassis_swerve.c;
- *   - 临时版只做"小陀螺", 平移暂时锁 0(等轮位/零位标定完再开)。
- *
- * 电机分配(半舵):
- *   转向 6020 x2: CAN1 id 5/6 -> 发 0x1FE(电流控制), 收 0x209/0x20A (DJIMotorInit)
- *   驱动 3508 x2: CAN1 id 1/2 -> 发 0x200, 收 0x201/0x202 (PowerControlInit)
- *   若 6020 实际是 ID 1/2, 改 chassis_swerve.c 顶部的 SWERVE_STEER_TX_ID0/1:
- *   那时会自动改走 0x1FF(电压控制), 反馈变 0x205/0x206, PID 增益要重调(量纲差约 5 倍)。
- *   ⚠ 转向 6020 千万不要用 PowerControlInit(): 那边内部数组写死 4 个会越界,
- *     而且 GM6020 的 5~8 号分组发的是 0x2FF(错), 应该是 0x1FE。
- *
- * 调参入口:
- *   - 机械参数/限幅: application/chassis/steering.h 顶部的 SWERVE_* 宏
- *   - 自旋角速度  : chassis_swerve.c 里的 volatile 变量 swerve_spin_w_radps (rad/s)
- *   - 现场观测    : swerve_dbg_* 一组 volatile 变量, VarScope 里直接加名字
- * ==================================================================== */
+#define REMOTE_CONTROL_PROTOCOL 1
+#define REMOTE_CONTROL_USE_SBUS 0
 
-/* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
+/* 开发板类型，选择当前工程对应的板型。 */
 // #define ONE_BOARD // 单板控制整车
 #define CHASSIS_BOARD //底盘板
 // #define GIMBAL_BOARD  //云台板
@@ -64,34 +38,18 @@
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
-/* ===== 拨盘传动链(2026-11-11 实机标定) =====
- *   电机转子 --[19:1 减速箱]--> 电机输出轴 --[2:1 齿轮]--> 拨轮
- *   总传动比 = 19 × 2 = 38
- *
- * 标定方法:连续单发 2 次,拨轮实际转 135° -> 每次 67.5°.
- *   旧代码每次命令 2565 转子度,故真实总比 = 2565 / 67.5 = 38.0.
- *   原先按 57(19×3) 估算,命令值【大了 1.5 倍】:
- *     -> 单发一次实际拨 1.5 个弹位,所以一次会出 2 发(跨过两个弹位对齐点);
- *     -> 连发的实际射频也一直是标称值的 1.5 倍(标称 8 发/秒 实为 12 发/秒).
- * 改成 38 后:单发 = 正好一个弹位(45°拨轮),连发标称射频也恢复准确. */
-#define NUM_PER_CIRCLE 8                                    // 拨盘一圈的弹位数(实测 8 个)
+
+// 改成 38 后:单发 = 正好一个弹位(45°拨轮),连发标称射频也恢复准确.
+#define NUM_PER_CIRCLE 10                                   // 拨盘一圈的弹位数(实测 10 个)
+/* ⚠ 换 DM4340 之后注意单位变化: 达妙电机回传的是【减速箱输出轴】的弧度,
+ *   也就是"输出轴转一圈 = 2π rad", 而 M3508 回传的是转子角度(要乘减速比)。
+ *   所以做单发时, DM4340 的一发 = 360/NUM_PER_CIRCLE = 36 输出度,
+ *   不要在 DM 上再乘 REDUCTION_RATIO_LOADER。 */
 #define REDUCTION_RATIO_GEARBOX 19.0f                       // M3508 电机减速箱
 #define REDUCTION_RATIO_LOADER_GEAR 2.0f                    // 电机输出轴 -> 拨轮 的齿轮
 #define REDUCTION_RATIO_LOADER (REDUCTION_RATIO_GEARBOX * REDUCTION_RATIO_LOADER_GEAR) // = 38
 
-/* ===== 单发位移校准系数(唯一需要现场微调的量) =====
- * 用途:位置环总会把拨盘多推一点点(实测命令 1710 转子度,实际走 1882,多 10%,
- *       来源是"到位后仍有个前冲/球簧轻推、且单向机构拉不回来").用这个系数扣掉.
- * 标定方法(必须做,因为遥测只能测电机转了多少,测不出拨轮绝对角度):
- *   1) 在拨盘和壳体上做对齐标记;
- *   2) 连打 8 发(8 发应该正好转 8 个弹位 = 拨轮 360° = 一整圈);
- *   3) 看标记:
- *        正好回到原位        -> ONE_BULLET_TRIM 保持 1.0(说明每发已是一格,
- *                               此时"偶尔两发"是机械问题,不是参数问题);
- *        多转了 X%(超前)     -> ONE_BULLET_TRIM 改成 (1 - X%);
- *        少转了 X%(滞后)     -> ONE_BULLET_TRIM 改成 (1 + X%).
- *   例:打 8 发后多转了约 10% 的一圈(约36°),就把 1.0 改成 0.90.
- * 注意:这是经验补偿,换弹仓/换弹簧/温度大变化后建议重新标一次. */
+
 #define ONE_BULLET_TRIM 1.0f
 #define ONE_BULLET_DEG_OUTPUT (360.0f / NUM_PER_CIRCLE)                                            // 一发 = 45 拨轮度
 #define ONE_BULLET_DELTA_ANGLE (ONE_BULLET_DEG_OUTPUT * REDUCTION_RATIO_LOADER * ONE_BULLET_TRIM)   // 默认 = 1710 转子度
@@ -153,6 +111,7 @@ typedef enum
     CHASSIS_ROTATE,            // 小陀螺模式
     CHASSIS_NO_FOLLOW,         // 不跟随，允许全向平移
     CHASSIS_FOLLOW_GIMBAL_YAW, // 跟随模式，底盘叠加角度环控制
+    CHASSIS_NAVIGATION,        // 导航模式，采用导航模块下发的 vx/vy/wz
 } chassis_mode_e;
 
 // 云台模式设置
@@ -240,11 +199,8 @@ typedef struct
 
 typedef struct
 {
-    float yaw_ref;
-    float yaw_angle;
-    float yaw_gyro;
-    uint8_t enable;
-    uint8_t mode;
+    float yaw_target_deg;
+    unsigned int enable;
 } Yaw_Ctrl_Cmd_s;
 
 
@@ -288,10 +244,8 @@ typedef struct
 
 typedef struct
 {
-    uint16_t yaw_motor_single_round_angle;
-    float yaw_angle;
-    float yaw_speed;
-    uint8_t online;
+    float yaw_motor_angle_deg;
+    unsigned int online;
 } Yaw_Upload_Data_s;
 
 
