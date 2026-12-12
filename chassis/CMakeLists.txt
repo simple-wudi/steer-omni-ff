@@ -18,6 +18,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # 指定工程名称和语言类型
 project(basic_framework C ASM) 
 
+set(SWERVE_TEST_STAGE "0" CACHE STRING "Half-swerve test: 0 baseline, 1 alignment, 2 alignment + feedforward + power")
+if(NOT SWERVE_TEST_STAGE MATCHES "^[012]$")
+    message(FATAL_ERROR "SWERVE_TEST_STAGE must be 0, 1 or 2")
+endif()
+
 # 选择构建类型
 set(CMAKE_BUILD_TYPE Debug) # Debug Release RelWithDebInfo MinSizeRel
 
@@ -108,6 +113,7 @@ endif ()
 # build binary and hex file
 # Keep the CMake target name extension-free so IDE analyzers do not append ".elf" twice.
 add_executable(${PROJECT_NAME}  ${SOURCES} ${ASM_SOURCES} ${LINKER_SCRIPT})
+target_compile_definitions(${PROJECT_NAME} PRIVATE SWERVE_TEST_STAGE=${SWERVE_TEST_STAGE})
 set_target_properties(${PROJECT_NAME} PROPERTIES SUFFIX ".elf")
 target_link_libraries(${PROJECT_NAME} "${DSP_LIBRARY}" m)
 

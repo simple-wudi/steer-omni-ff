@@ -20,6 +20,7 @@
 #include "motor_def.h"
 #include "stdint.h"
 #include "daemon.h"
+#include <stddef.h>
 
 #define DJI_MOTOR_CNT 12
 
@@ -105,6 +106,10 @@ void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback
  * @brief 该函数被motor_task调用运行在rtos上,motor_stask内通过osDelay()确定控制频率
  */
 void DJIMotorControl();
+
+/* Applies shared limits to CAN current requests after PID and feedforward. */
+typedef void (*DJIMotorOutputLimiter)(DJIMotorInstance *const *motors, int16_t *requests, size_t count);
+void DJIMotorSetOutputLimiter(DJIMotorOutputLimiter limiter);
 
 /**
  * @brief 停止电机,注意不是将设定值设为零,而是直接给电机发送的电流值置零

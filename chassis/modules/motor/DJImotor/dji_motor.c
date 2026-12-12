@@ -6,6 +6,12 @@
 static uint8_t idx = 0; // register idx,是该文件的全局电机索引,在注册时使用
 /* DJI电机的实例,此处仅保存指针,内存的分配将通过电机实例初始化时通过malloc()进行 */
 static DJIMotorInstance *dji_motor_instance[DJI_MOTOR_CNT] = {NULL}; // 会在control任务中遍历该指针数组进行pid计算
+static DJIMotorOutputLimiter output_limiter;
+
+void DJIMotorSetOutputLimiter(DJIMotorOutputLimiter limiter)
+{
+    output_limiter = limiter;
+}
 
 /**
  * @brief 由于DJI电机发送以四个一组的形式进行,故对其进行特殊处理,用6个(2can*3group)can_instance专门负责发送
@@ -266,6 +272,7 @@ void DJIMotorControl()
     Motor_Controller_s *motor_controller;   // 电机控制器
     DJI_Motor_Measure_s *measure;           // 电机测量值
     float pid_measure, pid_ref;             // 电机PID测量值和设定值
+    int16_t requests[DJI_MOTOR_CNT];
 
     // 遍历所有电机实例,进行串级PID的计算并设置发送报文的值
     for (size_t i = 0; i < idx; ++i)
@@ -322,15 +329,20 @@ void DJIMotorControl()
             LIMIT_MIN_MAX(set, -16384, 16384);
         }
 
-        // 分组填入发送数据
+        requests[i] = motor->stop_flag == MOTOR_STOP ? 0 : set;
+    }
+
+    if (output_limiter != NULL)
+        output_limiter(dji_motor_instance, requests, idx);
+
+    for (size_t i = 0; i < idx; ++i)
+    {
+        motor = dji_motor_instance[i];
         group = motor->sender_group;
         num = motor->message_num;
-        sender_assignment[group].tx_buff[2 * num] = (uint8_t)(set >> 8);         // 低八位
-        sender_assignment[group].tx_buff[2 * num + 1] = (uint8_t)(set & 0x00ff); // 高八位
-
-        // 若该电机处于停止状态,直接将buff置零
-        if (motor->stop_flag == MOTOR_STOP)
-            memset(sender_assignment[group].tx_buff + 2 * num, 0, sizeof(uint16_t));
+        set = requests[i];
+        sender_assignment[group].tx_buff[2 * num] = (uint8_t)(set >> 8);
+        sender_assignment[group].tx_buff[2 * num + 1] = (uint8_t)(set & 0x00ff);
     }
 
     // 遍历flag,检查是否要发送这一帧报文

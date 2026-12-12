@@ -4,6 +4,8 @@ param(
     [string]$Action = "build",
     [ValidateSet("Debug", "Release", "RelWithDebInfo", "MinSizeRel")]
     [string]$BuildType = "Debug",
+    [ValidateRange(0, 2)]
+    [int]$SwerveTestStage = 0,
     # Skip the rebuild and flash the image already present under build/.
     # Needed on machines where only the bundled ninja is available (no cmake).
     [switch]$NoBuild
@@ -13,6 +15,7 @@ $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $BuildDirectory = Join-Path $ProjectRoot "build"
+$SwerveStageSpecified = $PSBoundParameters.ContainsKey("SwerveTestStage")
 $TargetName = "basic_framework"
 $FlashBaseAddress = "0x08000000"
 
@@ -199,7 +202,7 @@ function Configure-Project {
     New-Item -ItemType Directory -Path $BuildDirectory -Force | Out-Null
     Reset-StaleCMakeCache
 
-    & $cmake -S $ProjectRoot -B $BuildDirectory -G Ninja "-DCMAKE_BUILD_TYPE=$BuildType" "-DCMAKE_MAKE_PROGRAM=$ninja"
+    & $cmake -S $ProjectRoot -B $BuildDirectory -G Ninja "-DCMAKE_BUILD_TYPE=$BuildType" "-DCMAKE_MAKE_PROGRAM=$ninja" "-DSWERVE_TEST_STAGE=$SwerveTestStage"
     if ($LASTEXITCODE -ne 0) {
         throw "CMake configure failed with exit code: $LASTEXITCODE"
     }
@@ -219,6 +222,12 @@ function Build-Project {
 
     # No cmake on this machine: keep using the existing build.ninja and only
     # rebuild what changed. This is the path the bundled ninja alone supports.
+    if ($SwerveStageSpecified) {
+        $cachedStage = Select-String -LiteralPath (Join-Path $BuildDirectory "CMakeCache.txt") -Pattern "^SWERVE_TEST_STAGE:STRING=$SwerveTestStage$" -Quiet -ErrorAction SilentlyContinue
+        if (-not $cachedStage) {
+            throw "CMake is required to change the configured half-swerve test stage."
+        }
+    }
     $ninja = Get-Ninja
     if (-not $ninja) {
         throw ("Neither cmake.exe nor ninja.exe was found.`n" +

@@ -9,4 +9,4 @@
 void ChassisSwerveInit(void);
 void ChassisSwerveStop(void);
 uint8_t ChassisSwerveMotorOnlineMask(void);
-void ChassisSwerveUpdate(const Steering_In_s *command);
+void ChassisSwerveUpdate(const Steering_In_s *command, float dt);

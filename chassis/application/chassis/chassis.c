@@ -16,6 +16,7 @@ static volatile ChassisMotionFrame_s received_motion;
 static Steering_In_s previous_manual;
 static uint32_t last_update;
 static float spin_rate_radps;
+static float spin_stop_remaining_s;
 
 volatile struct
 {
@@ -35,7 +36,7 @@ static void ReceiveMotion(CANInstance *can)
         return;
 
     memcpy(&frame, can->rx_buff, sizeof(frame));
-    if ((frame.mode_and_heading >> 13) > CHASSIS_NAVIGATION ||
+    if ((frame.mode_and_heading >> 13) > CHASSIS_SPIN_STOPPING ||
         (frame.mode_and_heading & 0x1FFFu) > 7200u)
         return;
 
@@ -92,16 +93,23 @@ void ChassisTask(void)
     if (!command_online || motor_online_mask != CHASSIS_SWERVE_ALL_MOTORS_ONLINE ||
         !isfinite(command.vx) || !isfinite(command.vy) || !isfinite(command.wz) ||
         !isfinite(command.offset_angle) || command.chassis_mode < CHASSIS_ROTATE ||
-        command.chassis_mode > CHASSIS_NAVIGATION)
+        command.chassis_mode > CHASSIS_SPIN_STOPPING)
     {
         previous_manual = (Steering_In_s){0};
+        spin_stop_remaining_s = 0.0f;
         ChassisSwerveStop();
         return;
     }
 
     Steering_In_s input = {.vx = command.vx, .vy = command.vy};
     if (command.chassis_mode == CHASSIS_ROTATE)
-        input.w = spin_rate_radps;
+        spin_stop_remaining_s = CHASSIS_SPIN_STOP_DURATION_S;
+    else if (command.chassis_mode == CHASSIS_SPIN_STOPPING)
+        spin_stop_remaining_s = ChassisSpinStopRemaining(spin_stop_remaining_s, elapsed > 0.0f ? elapsed : dt);
+    else
+        spin_stop_remaining_s = 0.0f;
+
+    input.w = spin_rate_radps * (spin_stop_remaining_s / CHASSIS_SPIN_STOP_DURATION_S);
 
     if (command.chassis_mode == CHASSIS_NAVIGATION)
     {
@@ -115,5 +123,5 @@ void ChassisTask(void)
         previous_manual = input;
     }
     Steering_ToBodyFrame(&input, command.offset_angle);
-    ChassisSwerveUpdate(&input);
+    ChassisSwerveUpdate(&input, dt);
 }

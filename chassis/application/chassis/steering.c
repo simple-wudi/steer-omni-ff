@@ -102,3 +102,15 @@ float Steering_LimitWheelSpeed(float target_rpm, float measured_rpm)
     const float limited_rpm = fminf(fabsf(target_rpm), forward_rpm + DRIVE_SPEED_HEADROOM_RPM);
     return direction * limited_rpm;
 }
+
+float Steering_AlignmentScale(const Steering_WheelTarget_s target[STEERING_MODULE_CNT],
+                              const float raw_angle[STEERING_MODULE_CNT])
+{
+    float max_error_deg = 0.0f;
+    for (size_t i = 0; i < STEERING_MODULE_CNT; ++i)
+        max_error_deg = fmaxf(max_error_deg, fabsf(target[i].angle_deg - raw_angle[i]));
+
+    if (max_error_deg >= 90.0f)
+        return 0.0f;
+    return fmaxf(0.0f, cosf(max_error_deg * STEERING_DEG2RAD));
+}

@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #define CHASSIS_MOTION_CAN_ID 0x315u
+#define CHASSIS_SPIN_STOP_DURATION_S 1.0f
 
 /* Single standard CAN frame, shared by the two STM32 boards. */
 typedef struct
@@ -24,7 +25,7 @@ static inline int16_t ChassisMotionQuantize(float value)
 static inline ChassisMotionFrame_s ChassisMotionEncode(int mode, float vx, float vy,
                                                        float wz, float heading_deg)
 {
-    if (mode < 0 || mode > 4 || !isfinite(vx) || !isfinite(vy) ||
+    if (mode < 0 || mode > 5 || !isfinite(vx) || !isfinite(vy) ||
         !isfinite(wz) || !isfinite(heading_deg))
         return (ChassisMotionFrame_s){0};
 
@@ -36,4 +37,10 @@ static inline ChassisMotionFrame_s ChassisMotionEncode(int mode, float vx, float
 static inline float ChassisMotionHeadingDeg(ChassisMotionFrame_s frame)
 {
     return (float)(frame.mode_and_heading & 0x1FFFu) * 0.05f - 180.0f;
+}
+
+static inline float ChassisSpinStopRemaining(float remaining_s, float elapsed_s)
+{
+    const float next = remaining_s - elapsed_s;
+    return next > 0.000001f ? next : 0.0f;
 }

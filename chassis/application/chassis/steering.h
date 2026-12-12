@@ -3,6 +3,10 @@
 #define STEERING_MODULE_CNT 2
 #define STEERING_DEG2RAD 0.01745329252f
 
+#ifndef SWERVE_TEST_STAGE
+#define SWERVE_TEST_STAGE 0
+#endif
+
 /* x 向前，y 向左。线速度为 mm/s，逆时针角速度为 rad/s。 */
 typedef struct
 {
@@ -25,3 +29,5 @@ void Steering_Solve(const Steering_In_s *command,
                     const float raw_angle[STEERING_MODULE_CNT],
                     Steering_WheelTarget_s target[STEERING_MODULE_CNT]);
 float Steering_LimitWheelSpeed(float target_rpm, float measured_rpm);
+float Steering_AlignmentScale(const Steering_WheelTarget_s target[STEERING_MODULE_CNT],
+                              const float raw_angle[STEERING_MODULE_CNT]);

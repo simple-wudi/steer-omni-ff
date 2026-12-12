@@ -135,6 +135,10 @@ void PowerMotorModelInitGm6020(PowerMotorModel_s *m);
  */
 float PowerMotorPredictPower(const PowerMotorModel_s *m, float current_raw, float speed_rpm);
 
+/* Uniform drive scale with per-motor nonnegative bus power and no regen credit. */
+float PowerCalcDriveScale(const PowerMotorModel_s *model, const float *current_raw,
+                          const float *speed_rpm, uint8_t count, float budget_w);
+
 /**
  * @brief 计算"统一比例缩放系数"：让所有电机按同一个比例降流，从而不改变轮速比
  *

@@ -75,6 +75,42 @@ float PowerMotorPredictPower(const PowerMotorModel_s *m, float current_raw, floa
 
 /* ============================== 统一比例限幅 ============================== */
 
+static float DriveBusPower(const PowerMotorModel_s *model, const float *current_raw,
+                           const float *speed_rpm, uint8_t count, float scale)
+{
+    float watts = 0.0f;
+    for (uint8_t i = 0; i < count; ++i)
+    {
+        const float current = truncf(current_raw[i] * scale);
+        watts += fmaxf(0.0f, PowerMotorPredictPower(model, current, speed_rpm[i]));
+    }
+    return watts;
+}
+
+float PowerCalcDriveScale(const PowerMotorModel_s *model, const float *current_raw,
+                          const float *speed_rpm, uint8_t count, float budget_w)
+{
+    if (budget_w <= 0.0f)
+        return 0.0f;
+    if (DriveBusPower(model, current_raw, speed_rpm, count, 1.0f) <= budget_w)
+        return 1.0f;
+    if (DriveBusPower(model, current_raw, speed_rpm, count, 0.0f) > budget_w)
+        return 0.0f;
+
+    /* Keep a known feasible lower bound even when braking power changes sign. */
+    float low = 0.0f;
+    float high = 1.0f;
+    for (uint8_t step = 0; step < 14; ++step)
+    {
+        const float mid = 0.5f * (low + high);
+        if (DriveBusPower(model, current_raw, speed_rpm, count, mid) <= budget_w)
+            low = mid;
+        else
+            high = mid;
+    }
+    return low;
+}
+
 float PowerCalcUniformScale(const PowerMotorModel_s *const *models,
                             const float *current_raw,
                             const float *speed_rpm,

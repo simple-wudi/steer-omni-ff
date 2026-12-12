@@ -112,6 +112,7 @@ typedef enum
     CHASSIS_NO_FOLLOW,         // 不跟随，允许全向平移
     CHASSIS_FOLLOW_GIMBAL_YAW, // 跟随模式，底盘叠加角度环控制
     CHASSIS_NAVIGATION,        // 导航模式，采用导航模块下发的 vx/vy/wz
+    CHASSIS_SPIN_STOPPING,     // 退出小陀螺，底盘按斜坡减速
 } chassis_mode_e;
 
 // 云台模式设置

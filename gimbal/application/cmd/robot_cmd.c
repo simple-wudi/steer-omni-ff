@@ -283,7 +283,7 @@ static void SbusGimbalControl(void)
         gimbal_cmd_send.pitch = (PITCH_MIN_ANGLE + PITCH_MAX_ANGLE) * 0.5f;
         return;
     }
-    if (chassis_cmd_send.chassis_mode != CHASSIS_ROTATE)
+    if (chassis_cmd_send.chassis_mode != CHASSIS_ROTATE && !gimbal_cmd_send.yaw_world_hold)
         gimbal_cmd_send.yaw += sbus_gimbal_config.yaw_direction *
             SbusGimbalAxis(rc_data[TEMP].rc.rocker_r_) * sbus_gimbal_config.yaw_rate * dt;
     gimbal_cmd_send.pitch += sbus_gimbal_config.pitch_direction *
@@ -576,6 +576,42 @@ static void EmergencyHandler()
     }
 }
 
+#ifdef GIMBAL_BOARD
+static uint8_t spin_was_sent;
+static uint8_t spin_stopping;
+static uint32_t spin_stop_started_us;
+
+static uint8_t IsSpinMode(chassis_mode_e mode)
+{
+    return mode == CHASSIS_ROTATE || mode == CHASSIS_SPIN_STOPPING;
+}
+
+static void SetSpinStopMode(void)
+{
+    if (chassis_cmd_send.chassis_mode != CHASSIS_NO_FOLLOW)
+    {
+        spin_stopping = 0;
+        return;
+    }
+    if (!spin_was_sent && !spin_stopping)
+        return;
+
+    const uint32_t now_us = (uint32_t)DWT_GetTimeline_us();
+    if (spin_was_sent)
+    {
+        spin_stop_started_us = now_us;
+        spin_stopping = 1;
+    }
+
+    /* Keep yaw locked through the ramp, plus margin for board-to-board CAN scheduling. */
+    const uint32_t hold_us = (uint32_t)(CHASSIS_SPIN_STOP_DURATION_S * 1000000.0f) + 50000u;
+    if (now_us - spin_stop_started_us < hold_us)
+        chassis_cmd_send.chassis_mode = CHASSIS_SPIN_STOPPING;
+    else
+        spin_stopping = 0;
+}
+#endif
+
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
 void RobotCMDTask()
 {
@@ -617,7 +653,8 @@ void RobotCMDTask()
 #endif
 
 #ifdef GIMBAL_BOARD
-    if (chassis_cmd_send.chassis_mode != CHASSIS_ROTATE &&
+    SetSpinStopMode();
+    if (!IsSpinMode(chassis_cmd_send.chassis_mode) &&
         NavigationGetCommand(&navigation_command) != 0u)
     {
         /* A5 的 vx/vy 保持云台坐标系：底盘沿用 offset_angle 只转换一次再计算轮速。 */
@@ -627,7 +664,7 @@ void RobotCMDTask()
         chassis_cmd_send.chassis_mode = CHASSIS_NAVIGATION;
     }
 
-    if (chassis_cmd_send.chassis_mode != CHASSIS_ROTATE &&
+    if (!IsSpinMode(chassis_cmd_send.chassis_mode) &&
         (NavigationGetYawTarget(&navigation_yaw_target_rad) != 0u) &&
         (NavigationGetYawReference(&navigation_yaw_zero_deg) != 0u))
     {
@@ -678,12 +715,17 @@ void RobotCMDTask()
     PubPushMessage(chassis_cmd_pub, (void *)&chassis_cmd_send);
 #endif // ONE_BOARD
 #ifdef GIMBAL_BOARD
-    gimbal_cmd_send.yaw_world_hold = chassis_cmd_send.chassis_mode == CHASSIS_ROTATE;
+    gimbal_cmd_send.yaw_world_hold = IsSpinMode(chassis_cmd_send.chassis_mode);
     if (gimbal_cmd_send.yaw_world_hold && !gimbal_fetch_data.yaw_world_hold_active)
         chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
     if (switch_is_down(rc_data[TEMP].rc.switch_right) ||
         (!gimbal_fetch_data.yaw_online && chassis_cmd_send.chassis_mode != CHASSIS_NAVIGATION))
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+    spin_was_sent = chassis_cmd_send.chassis_mode == CHASSIS_ROTATE;
+    if (chassis_cmd_send.chassis_mode != CHASSIS_SPIN_STOPPING)
+        spin_stopping = 0;
+    if (chassis_cmd_send.chassis_mode == CHASSIS_ZERO_FORCE)
+        gimbal_cmd_send.yaw_world_hold = 0;
     gimbal_dbg_cmd_vx     = chassis_cmd_send.vx;
     gimbal_dbg_cmd_vy     = chassis_cmd_send.vy;
     gimbal_dbg_cmd_offset = chassis_cmd_send.offset_angle;

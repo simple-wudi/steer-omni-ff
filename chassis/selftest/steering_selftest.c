@@ -3,6 +3,9 @@
 #include "yaw_link.h"
 #include <math.h>
 #include <stdio.h>
+#if SWERVE_TEST_STAGE >= 2
+#include "power_manager.h"
+#endif
 
 static int checks;
 static int failures;
@@ -131,6 +134,24 @@ int main(void)
     check("single-frame wrapped heading", ChassisMotionHeadingDeg(motion), -90.0f);
     motion = ChassisMotionEncode(2, NAN, 0.0f, 0.0f, 0.0f);
     check("invalid command becomes zero force", motion.mode_and_heading >> 13, 0.0f);
+    motion = ChassisMotionEncode(5, 0.0f, 0.0f, 0.0f, 0.0f);
+    check("single-frame spin stop mode", motion.mode_and_heading >> 13, 5.0f);
+
+    float spin_remaining_s = CHASSIS_SPIN_STOP_DURATION_S;
+    command = (Steering_In_s){0};
+    const float spin_rate = Steering_SpinRateForRotorRpm(3600.0f);
+    for (int i = 1; i <= 200; ++i)
+    {
+        spin_remaining_s = ChassisSpinStopRemaining(spin_remaining_s, 0.005f);
+        if (i == 100 || i == 200)
+        {
+            command.w = spin_rate * (spin_remaining_s / CHASSIS_SPIN_STOP_DURATION_S);
+            Steering_Solve(&command, zero, target);
+            check("spin stop rotor 0", fabsf(target[0].speed_rpm), i == 100 ? 1800.0f : 0.0f);
+            check("spin stop rotor 1", fabsf(target[1].speed_rpm), i == 100 ? 1800.0f : 0.0f);
+        }
+    }
+    check("spin stop does not go past zero", ChassisSpinStopRemaining(spin_remaining_s, 0.02f), 0.0f);
 
     check("blocked wheel has bounded forward target", Steering_LimitWheelSpeed(9000.0f, 0.0f), 1800.0f);
     check("blocked wheel has bounded reverse target", Steering_LimitWheelSpeed(-9000.0f, 0.0f), -1800.0f);
@@ -143,6 +164,45 @@ int main(void)
     check("positive drift needs negative correction", YawLinkHeadingErrorDeg(40.0f, 55.0f), -15.0f);
     check("negative drift needs positive correction", YawLinkHeadingErrorDeg(40.0f, 25.0f), 15.0f);
     check("world heading wraps without a jump", YawLinkHeadingErrorDeg(179.0f, -179.0f), -2.0f);
+
+#if SWERVE_TEST_STAGE >= 1
+    command = (Steering_In_s){.vx = 1000.0f};
+    Steering_Solve(&command, continuous, target);
+    check("aligned multi-turn encoders keep full drive", Steering_AlignmentScale(target, continuous), 1.0f);
+    const float uneven[STEERING_MODULE_CNT] = {continuous[0] + 60.0f, continuous[1]};
+    Steering_Solve(&command, uneven, target);
+    const float common_scale = Steering_AlignmentScale(target, uneven);
+    check("slower steer limits both wheels", common_scale, 0.5f);
+    check("common scale keeps right wheel sign", common_scale * target[1].speed_rpm, -0.5f * forward_rpm);
+    command = (Steering_In_s){.vy = 1000.0f};
+    Steering_Solve(&command, zero, target);
+    check("perpendicular wheels suppress propulsion", Steering_AlignmentScale(target, zero), 0.0f);
+    command = (Steering_In_s){.vx = -1000.0f};
+    Steering_Solve(&command, continuous, target);
+    check("reverse equivalence does not cut aligned drive", Steering_AlignmentScale(target, continuous), 1.0f);
+#endif
+
+#if SWERVE_TEST_STAGE >= 2
+    PowerMotorModel_s motor_model;
+    PowerMotorModelInitM3508(&motor_model);
+    const float current[STEERING_MODULE_CNT] = {12000.0f, -6000.0f};
+    const float rpm[STEERING_MODULE_CNT] = {4500.0f, 3000.0f};
+    check("zero drive budget removes both drive requests",
+          PowerCalcDriveScale(&motor_model, current, rpm, STEERING_MODULE_CNT, 0.0f), 0.0f);
+    check("unconstrained current is passed through",
+          PowerCalcDriveScale(&motor_model, current, rpm, STEERING_MODULE_CNT, 300.0f), 1.0f);
+    for (int budget = 12; budget <= 100; budget += 4)
+    {
+        const float scale = PowerCalcDriveScale(&motor_model, current, rpm, STEERING_MODULE_CNT, (float)budget);
+        const float first = truncf(current[0] * scale);
+        const float second = truncf(current[1] * scale);
+        const float predicted = fmaxf(0, PowerMotorPredictPower(&motor_model, first, rpm[0]))
+                              + fmaxf(0, PowerMotorPredictPower(&motor_model, second, rpm[1]));
+        check("mixed motoring/braking respects modeled budget", predicted <= budget, 1.0f);
+        check("mixed motoring/braking uses available power", predicted, (float)budget);
+        check("one scale preserves drive to brake current ratio", fabsf(first + 2.0f * second) <= 1.0f, 1.0f);
+    }
+#endif
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
