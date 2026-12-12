@@ -34,7 +34,7 @@ volatile float friction_l_temp = 0.0f;           // 左摩擦轮温度(判断是
 volatile float friction_r_temp = 0.0f;           // 右摩擦轮温度
 volatile float friction_target_speed_abs = 0.0f; // 当前目标转速参?
 /* 摩擦轮低速测试：1=用 friction_test_speed_abs 覆盖弹速档位；0=正常弹速 */
-volatile uint8_t friction_test_enable = 1;
+volatile uint8_t friction_test_enable = 0;  /* 0 = real speed, 1 = slow test */
 volatile float friction_test_speed_abs = 3000.0f;
 /* ---- [新增] 单发延迟测量结果(?1kHz ?ShootLatencyDetect 更新,见文件末? ---- */
 volatile float   dbg_lat_ms   = -1.0f;           // 指令 -> 过弹 延迟(ms)
@@ -323,9 +323,11 @@ void ShootInit()
         },
         .motor_type = M3508};
     friction_config.can_init_config.tx_id = 2;
+    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     friction_l = DJIMotorInit(&friction_config);
 
-    friction_config.can_init_config.tx_id = 3;  // 右摩擦轮,改txid和方向就?    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+    friction_config.can_init_config.tx_id = 1;  // 右摩擦轮,改txid和方向    
+    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
     friction_r = DJIMotorInit(&friction_config);
 
         CANComm_Init_Config_s shoot_comm_conf = {
@@ -353,8 +355,16 @@ void ShootTask()
     // 从cmd获取控制数据
     SubGetMessage(shoot_sub, &shoot_cmd_recv);
 
+    /* [连发延迟] 拨盘开转(load_mode 变 BURSTFIRE)的上升沿 → 记录 T0，
+     * 之后由 1kHz 的 ShootLatencyDetect 测"第一发摩擦轮掉速"的延迟, 结果写入 dbg_lat_ms。 */
+    static uint8_t last_load_mode = 0xFF;
+    if (shoot_cmd_recv.load_mode == LOAD_BURSTFIRE && last_load_mode != LOAD_BURSTFIRE)
+        ShootLatencyKick();
+    last_load_mode = shoot_cmd_recv.load_mode;
+
     /* ---------- [移植] 刷新监测变量(放在模式分派之前,任何模式下都更新) ---------- */
-    friction_l_speed_abs = fabsf(friction_l->measure.speed_aps); // 左轮取绝对?    friction_r_speed_abs = fabsf(friction_r->measure.speed_aps); // 右轮取绝对?    friction_speed_diff = friction_l_speed_abs - friction_r_speed_abs; // 左减?    friction_l_speed_raw = friction_l->measure.speed_aps;       // 带符?判断转向
+    friction_l_speed_abs = fabsf(friction_l->measure.speed_aps); // 左轮取绝对?    
+    friction_r_speed_abs = fabsf(friction_r->measure.speed_aps); // 右轮取绝对?    friction_speed_diff = friction_l_speed_abs - friction_r_speed_abs; // 左减?    friction_l_speed_raw = friction_l->measure.speed_aps;       // 带符?判断转向
     friction_r_speed_raw = friction_r->measure.speed_aps;
     friction_l_current = (float)friction_l->measure.real_current; // 诊断反馈?恒为0说明反馈丢了
     friction_r_current = (float)friction_r->measure.real_current;
