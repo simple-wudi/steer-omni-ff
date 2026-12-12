@@ -79,8 +79,8 @@ static uint8_t SbusSwitch(int16_t value)
 static void sbus_to_rc(const uint8_t *b)
 {
     memset(&rc_ctrl[TEMP], 0, sizeof(RC_ctrl_t));
-    rc_ctrl[TEMP].rc.rocker_r_ = SbusAxis(b, 0);
-    rc_ctrl[TEMP].rc.rocker_r1 = SbusAxis(b, 1);
+    rc_ctrl[TEMP].rc.rocker_r_ = SbusAxis(b, 0);  // CH1: 右摇杆横向
+    rc_ctrl[TEMP].rc.rocker_r1 = SbusAxis(b, 1);  // CH2: 右摇杆纵向
     rc_ctrl[TEMP].rc.rocker_l_ = SbusAxis(b, 3);  // CH4: 左摇杆横向
     rc_ctrl[TEMP].rc.rocker_l1 = SbusAxis(b, 2);  // CH3: 左摇杆纵向
     rc_ctrl[TEMP].rc.switch_left = SbusSwitch(SbusAxis(b, 8)); // CH9 / SwC，三段左开关
