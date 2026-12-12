@@ -32,3 +32,15 @@ JLinkLog.txt
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Local debug exports and packages
+*.bak
+/_can.txt
+/_ch_init.txt
+/_ch_pw.txt
+/_gimbal_rc.patch
+/_pm.txt
+/_sw_a.txt
+/_sw_b.txt
+/_swerve_tail.txt
+/chassis.zip
