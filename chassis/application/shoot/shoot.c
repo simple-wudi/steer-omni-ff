@@ -20,26 +20,37 @@
 #include "dm4340.h"
 #include "bsp_log.h"
 
+#include <string.h> /* memset / memcpy */
+
 /* ---- 拨盘参数: 改这里 ---- */
 #define DM_LOADER_SLOTS      (NUM_PER_CIRCLE)   /* 弹槽数(robot_def.h 里 = 10) */
-#define DM_LOADER_RATE_BPS   (0.0f)             /* 先设为 0: 只使能/保持零速, 验证反馈 */
 
 #define DM_LOADER_CAN        hcan2      /* 挂在底盘 CAN2 */
 #define DM_LOADER_TX_ID      (0x002u)   /* 电机 CAN ID            */
 #define DM_LOADER_RX_ID      (0x012u)   /* MASTER ID(反馈帧)      */
 
-#define DM_LOADER_TEST_VEL   (DM_LOADER_RATE_BPS * 6.2831853f / (float)DM_LOADER_SLOTS)
-                                    /* 目标转速 rad/s(输出轴)。5 发/秒 @10 槽 = π ≈ 3.14 rad/s = 180°/s */
+/* 云台板 <-> 底盘板 打弹指令: 云台 CAN1 发 0x314, 底盘 CAN1 回 0x313。 */
+#define DM_LOADER_CMD_RX_ID  (0x314u)
+#define DM_LOADER_FB_TX_ID   (0x313u)
+
+/* 方向: 正速度应当"把弹拨出去"。实车反了就改成 -1.0f。 */
+#define DM_LOADER_DIR        (+1.0f)
+/* 目标转速上限(输出轴 rad/s): 20 rad/s 约等于 31 发/秒 @10 槽。 */
+#define DM_LOADER_MAX_RAD_S  (20.0f)
+/* 加减速斜坡 rad/s^2: 40 时约 0.5s 从 0 加到 20 rad/s。 */
+#define DM_LOADER_ACCEL      (40.0f)
+
 #define DM_LOADER_TEST_KD    (4.5f)     /* 内置速度阻尼(相当于 P), 上限 5 —— 调高更"咬得住"转速 */
 #define DM_LOADER_TEST_KI    (2.0f)     /* 软件积分(消掉稳态掉速), 0 = 关掉 */
 #define DM_LOADER_TAU_FF_MAX (3.0f)     /* 积分前馈力矩上限 N·m, 卡弹时最多顶这么大 */
-#define DM_LOADER_START_MS   (0.0f)     /* 上电立即开始 */
-#define DM_LOADER_RAMP_MS    (1000.0f)  /* 1s 内加到目标转速 */
 
 static DM4340Instance *loader_dm;
-static float loader_t0;
+static CANCommInstance *shoot_can_comm;
+static Shoot_Ctrl_Cmd_s shoot_cmd_recv;         /* 云台下发的发射指令 */
+static Shoot_Upload_Data_s shoot_feedback_send; /* 回传: 拨盘角度/转速/力矩 */
 static uint32_t loader_last_enable_ms;
-static uint8_t  loader_alive_once;   /* 是否曾经收到过反馈 */
+static uint8_t  loader_enabled;      /* 1 = 当前已发过使能 */
+static float    loader_vel_cmd;      /* 斜坡后的目标转速 rad/s(输出轴) */
 static float    loader_vel_integ;    /* 速度环积分项(输出为前馈力矩 N·m) */
 
 /* VarScope / 调试器里直接加名字就能看 */
@@ -66,97 +77,136 @@ void ShootInit(void)
     };
 
     loader_dm = DM4340Init(&cfg);
-    loader_t0            = DWT_GetTimeline_ms();
-    loader_last_enable_ms = loader_t0;
-    loader_alive_once     = 0u;
+    loader_last_enable_ms = (uint32_t)DWT_GetTimeline_ms();
+    loader_enabled        = 0u;
+    loader_vel_cmd        = 0.0f;
+    loader_vel_integ      = 0.0f;
+
+    /* 打弹指令/反馈: 云台每 5ms 发一帧 0x314, 底盘每 5ms 回一帧 0x313。
+     * daemon 10 拍 x 10ms = 100ms 收不到指令就判离线, 拨盘立即停。 */
+    CANComm_Init_Config_s comm = {
+        .can_config = {.can_handle = &hcan1,
+                       .tx_id = DM_LOADER_FB_TX_ID,
+                       .rx_id = DM_LOADER_CMD_RX_ID},
+        .recv_data_len = sizeof(Shoot_Ctrl_Cmd_s),
+        .send_data_len = sizeof(Shoot_Upload_Data_s),
+        .daemon_count  = 10,
+    };
+    shoot_can_comm = CANCommInit(&comm);
 
     if (loader_dm == NULL)
         LOGERROR("[shoot] DM4340 init FAILED");
+    else if (shoot_can_comm == NULL)
+        LOGERROR("[shoot] loader CANComm init FAILED");
     else
-        LOGINFO("[shoot] DM4340 loader ready (slow spin test)");
+        LOGINFO("[shoot] DM4340 loader ready (burst from gimbal 0x314)");
 }
 
 void ShootTask(void)
 {
-    float t;
-    float k;
-    float vel_cmd;
-    float now;
+    float dt;
+    float target = 0.0f;
+    unsigned int want;
 
-    if (loader_dm == NULL) return;
+    if (loader_dm == NULL || shoot_can_comm == NULL)
+        return;
 
-    /* ---- 还没收到过反馈: 每 200ms 补发一次"使能" ----
-     * 达妙电机的使能是一次性命令, 上电顺序不对(或电机比板子晚上电)就会丢,
-     * 表现就是"代码在发帧, 但电机一动不动、LED 闪红灯"。
-     * 这里一直补到收到第一帧反馈为止。 */
-    if (loader_dm->measure.rx_count == 0u)
+    /* ---------- 1. 取云台下发的打弹指令 ---------- */
+    memset(&shoot_cmd_recv, 0, sizeof(shoot_cmd_recv));
+    if (CANCommIsOnline(shoot_can_comm))
+        memcpy(&shoot_cmd_recv, CANCommGet(shoot_can_comm), sizeof(shoot_cmd_recv));
+
+    /* 只有"遥控在线 + 云台没有急停"才允许拨盘动。 */
+    want = CANCommIsOnline(shoot_can_comm) &&
+           shoot_cmd_recv.shoot_mode != SHOOT_OFF;
+
+    /* ---------- 2. 使能 / 失能 ---------- */
+    if (want)
     {
-        now = DWT_GetTimeline_ms();
-        if (now - loader_last_enable_ms > 200.0f)
+        /* 使能是一次性命令: 上电顺序不对会丢, 收到第一帧反馈前每 200ms 补发。 */
+        if (!loader_enabled ||
+            (loader_dm->measure.rx_count == 0u &&
+             DWT_GetTimeline_ms() - (float)loader_last_enable_ms > 200.0f))
         {
             DM4340Enable(loader_dm);
-            loader_last_enable_ms = (uint32_t)now;
+            loader_last_enable_ms = (uint32_t)DWT_GetTimeline_ms();
         }
+        loader_enabled = 1u;
     }
-    else if (loader_alive_once == 0u)
+    else if (loader_enabled)
     {
-        /* 第一次真的收到反馈才算"上线", 从现在开始计时做斜坡, 避免接通的瞬间猛转 */
-        loader_alive_once = 1u;
-        loader_t0 = DWT_GetTimeline_ms();
+        DM4340Disable(loader_dm);
+        loader_enabled   = 0u;
+        loader_vel_cmd   = 0.0f;
+        loader_vel_integ = 0.0f;
     }
 
-    t = DWT_GetTimeline_ms() - loader_t0;
+    /* ---------- 3. 目标转速: 连发 -> 按射频换算; 其它 -> 0 ---------- */
+    if (want && shoot_cmd_recv.load_mode == LOAD_BURSTFIRE &&
+        shoot_cmd_recv.shoot_rate > 0.0f)
+    {
+        /* 发/秒 -> 输出轴 rad/s: 每打一发拨盘转 2π/槽数 */
+        target = DM_LOADER_DIR * shoot_cmd_recv.shoot_rate *
+                 6.2831853f / (float)DM_LOADER_SLOTS;
 
-    if (t < DM_LOADER_START_MS)
-    {
-        /* 静置期也必须每拍发帧: 达妙电机超过 ~10ms 收不到帧就会掉使能 */
-        vel_cmd = 0.0f;
-    }
-    else
-    {
-        k = (t - DM_LOADER_START_MS) / DM_LOADER_RAMP_MS;
-        if (k > 1.0f) k = 1.0f;
-        vel_cmd = DM_LOADER_TEST_VEL * k;
+        if (target >  DM_LOADER_MAX_RAD_S) target =  DM_LOADER_MAX_RAD_S;
+        if (target < -DM_LOADER_MAX_RAD_S) target = -DM_LOADER_MAX_RAD_S;
     }
 
-    /* ---- 速度环 ----
-     * P: 用达妙 MIT 自带的 Kd(跑在电机内部, 频率远高于这里的 200Hz)
-     * I: 我这里算, 输出当成前馈力矩 τ_ff 发下去 —— 用来消掉负载造成的稳态掉速
-     *    (只有 P 的话, 卡着弹仓弹簧时会一直比目标慢) */
+    /* ---------- 4. 斜坡(dt 由 DWT 计算, 与调用频率无关) ---------- */
     {
         static uint32_t dt_cnt;
-        float dt  = DWT_GetDeltaT(&dt_cnt);
-        float err;
-        float tau_ff;
+        float step;
 
+        dt = DWT_GetDeltaT(&dt_cnt);
         if (dt <= 0.0f || dt > 0.05f) dt = 0.005f;
 
-        err = vel_cmd - loader_dm->measure.velocity_rad_s;
+        step = DM_LOADER_ACCEL * dt;
+        if (target > loader_vel_cmd + step)
+            loader_vel_cmd += step;
+        else if (target < loader_vel_cmd - step)
+            loader_vel_cmd -= step;
+        else
+            loader_vel_cmd = target;
+    }
 
-        if (vel_cmd <= 0.0f)
+    /* ---------- 5. 输出: MIT 速度 + 积分前馈 ----------
+     * P: 用达妙 MIT 自带的 Kd(跑在电机内部, 频率远高于这里的 200Hz)
+     * I: 这里算, 输出当前馈力矩 —— 消掉负载(弹仓弹簧)造成的稳态掉速 */
+    if (loader_enabled)
+    {
+        float err = loader_vel_cmd - loader_dm->measure.velocity_rad_s;
+        float tau_ff;
+
+        if (loader_vel_cmd == 0.0f)
         {
-            loader_vel_integ = 0.0f;   /* 没在转就别积, 免得一启动就冲出去 */
+            loader_vel_integ = 0.0f;   /* 不转就不积, 免得一启动就冲出去 */
         }
         else
         {
             loader_vel_integ += DM_LOADER_TEST_KI * err * dt;
-
             if (loader_vel_integ >  DM_LOADER_TAU_FF_MAX) loader_vel_integ =  DM_LOADER_TAU_FF_MAX;
             if (loader_vel_integ < -DM_LOADER_TAU_FF_MAX) loader_vel_integ = -DM_LOADER_TAU_FF_MAX;
         }
-
         tau_ff = loader_vel_integ;
 
-        DM4340SetMIT(loader_dm, 0.0f, vel_cmd, 0.0f, DM_LOADER_TEST_KD, tau_ff);
+        /* 每拍都必须发 MIT 帧, 达妙电机超过 ~10ms 收不到帧会掉使能。 */
+        DM4340SetMIT(loader_dm, 0.0f, loader_vel_cmd, 0.0f, DM_LOADER_TEST_KD, tau_ff);
 
         dm_dbg_vel_err = err;
         dm_dbg_tau_ff  = tau_ff;
     }
 
-    dm_dbg_vel_cmd  = vel_cmd;
+    /* ---------- 6. 反馈给云台(0x313): 角度/转速/力矩 ---------- */
+    shoot_feedback_send.loader_angle   = loader_dm->measure.position_rad * RAD_2_DEGREE;
+    shoot_feedback_send.loader_speed   = loader_dm->measure.velocity_rad_s * RAD_2_DEGREE;
+    shoot_feedback_send.loader_current = loader_dm->measure.torque_nm;
+    CANCommSend(shoot_can_comm, (uint8_t *)&shoot_feedback_send);
+
+    /* ---------- 7. 调试变量(VarScope 直接加名字) ---------- */
+    dm_dbg_vel_cmd  = loader_vel_cmd;
     dm_dbg_vel_now  = loader_dm->measure.velocity_rad_s;
-    /* 把 rad/s 换算成"发/秒": 发/秒 = 角速度 / (2π/槽数) */
-    dm_dbg_rate_cmd = vel_cmd * (float)DM_LOADER_SLOTS / 6.2831853f;
+    dm_dbg_rate_cmd = loader_vel_cmd * (float)DM_LOADER_SLOTS / 6.2831853f;
     dm_dbg_rate_now = loader_dm->measure.velocity_rad_s * (float)DM_LOADER_SLOTS / 6.2831853f;
     dm_dbg_pos_rad  = loader_dm->measure.position_rad;
     dm_dbg_tau_nm   = loader_dm->measure.torque_nm;

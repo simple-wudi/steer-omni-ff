@@ -353,40 +353,14 @@ static void RemoteControlSet()
     else
         shoot_cmd_send.friction_mode = FRICTION_OFF;
     // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
-    /* ===== [临时] 遥控器单发测试 =====
-     * 右开关【上】(原本是"开弹舱",底盘侧为空实现,不影响其他功能)时:
-     *     拨轮点一下 = 打一发. 实现方式:借用底盘已工作的单发路径 LOAD_1_BULLET,
-     *     只在"刚推过 -500 的上升沿"起算,保持 450ms(拨完一发约 320ms,留余量)
-     *     后自动回 LOAD_STOP. 这样 load_mode 有 2->0 的跳变,
-     *     底盘的 loader_last_mode 才会重新锁存目标(否则不会重新计算目标角度).
-     * 右开关【中/下】时: 拨轮推过 -500 = 原来的正常连发,行为完全不变.
-     * 判读:VOFA+ ch9 应出现 2(LOAD_1_BULLET) 的脉冲; ch7 每个脉冲涨 2565(=一个弹位).
-     * 用完恢复:把下面整个 if/else 换回
-     *     if (rc_data[TEMP].rc.dial < -500) shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-     *     else                              shoot_cmd_send.load_mode = LOAD_STOP; */
-    if (switch_is_up(rc_data[TEMP].rc.switch_right))
-    {
-        static uint8_t last_trig = 0;
-        static float   shot_end  = 0.0f;
-        float   now_ms = DWT_GetTimeline_ms();
-        uint8_t trig   = (rc_data[TEMP].rc.dial < -500) ? 1u : 0u;
-
-        if (trig && !last_trig)             // 上升沿:刚推过 -500
-        {
-            shot_end = now_ms + 700.0f;     // 保持 700ms(>=底盘 dead_time 650,让动作走完再切)
-            ShootLatencyKick();             // [新增] 记下此刻,用于测"指令->出弹"延迟
-        }
-        last_trig = trig;
-
-        shoot_cmd_send.load_mode = (now_ms < shot_end) ? LOAD_1_BULLET : LOAD_STOP;
-    }
+    /* [临时] 单发已停用：load_mode 只由 CH5 拨轮决定，推过 -500 即连发。
+     * 原单发实现（CH8 上档 + 拨轮过 -500 的上升沿 → LOAD_1_BULLET 保持 700ms）
+     * 会让"允许控制"的唯一档位同时变成单发档，连发永远轮不到，故整段删除。
+     * 恢复时把这里换回 if (switch_is_up(switch_right)) { ... } else { ... } 即可。 */
+    if (rc_data[TEMP].rc.dial < -500)
+        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
     else
-    {
-        if (rc_data[TEMP].rc.dial < -500)
-            shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-        else
-            shoot_cmd_send.load_mode = LOAD_STOP;
-    }
+        shoot_cmd_send.load_mode = LOAD_STOP;
     // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
     shoot_cmd_send.shoot_rate = shoot_rate_now; // [调试] 由 V 键切档
 }
@@ -551,6 +525,14 @@ static void EmergencyHandler()
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
+    }
+    else
+    {
+        /* [修复] 原来 SBUS 分支只会把 shoot_mode 写成 SHOOT_OFF，从不置 SHOOT_ON，
+         * 于是 ShootTask 每拍都认为处于急停，摩擦轮永远不转（拨轮指令发不出去）。
+         * 条件与上面互补：遥控在线、未急停、CH8 不在下档 → 允许发射。
+         * 摩擦轮本身仍由 CH5 拨轮决定（dial < -100 才 FRICTION_ON）。 */
+        shoot_cmd_send.shoot_mode = SHOOT_ON;
     }
     return;
 #endif
