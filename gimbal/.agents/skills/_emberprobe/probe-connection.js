@@ -1,5 +1,6 @@
 "use strict";
 const { USB_PROFILES, matchesUsbIds } = require("./probe-profile");
+const { targetArch } = require("./target-detection");
 
 function connectionError(code, message, details = {}) {
     const key = {
@@ -48,6 +49,12 @@ function normalizeAdapterSpeed(value = 0) {
             "Adapter speed must be an integer kHz value; 0 uses the script default"
         );
     return number;
+}
+
+function normalizeCmsisDapQuirk(value = "auto") {
+    if (value === undefined || value === null || value === "") return "auto";
+    if (["auto", "enable", "disable"].includes(value)) return value;
+    throw connectionError("CMSIS_DAP_QUIRK_INVALID", 'CMSIS-DAP quirk mode must be "auto", "enable", or "disable"');
 }
 
 function isJlink(config) {
@@ -121,7 +128,8 @@ function serialMatches(device, serial) {
 
 function resolveProbeConnection(config, inventory = { devices: [], available: false }) {
     const profile = config.profile;
-    /** @type {ReturnType<typeof connectionIdentity> & {deviceId: string, selection: any, adapterSerial?: string, adapterBackend?: string, selectionIdentity?: any}} */
+    const cmsisDapQuirk = normalizeCmsisDapQuirk(config.cmsisDapQuirk);
+    /** @type {ReturnType<typeof connectionIdentity> & {deviceId: string, selection: any, adapterSerial?: string, adapterBackend?: string, cmsisDapQuirk?: string, selectionIdentity?: any}} */
     const result = {
         ...connectionIdentity(config),
         deviceId: "",
@@ -150,6 +158,7 @@ function resolveProbeConnection(config, inventory = { devices: [], available: fa
             ...result,
             probeSerial: serial,
             adapterSerial: serial,
+            ...(profile.family === "cmsis-dap" && cmsisDapQuirk !== "auto" ? { cmsisDapQuirk } : {}),
             selectionIdentity: {
                 kind: profile.kind,
                 profile: profile.fingerprint,
@@ -280,6 +289,7 @@ function resolveProbeConnection(config, inventory = { devices: [], available: fa
     // A Windows device with an HID interface and no WinUSB/libusb one can only be opened through HID.
     if (family === "cmsis-dap" && profile?.backend === "auto" && windowsHidOnly(selected))
         result.adapterBackend = "hid";
+    if (family === "cmsis-dap" && cmsisDapQuirk !== "auto") result.cmsisDapQuirk = cmsisDapQuirk;
     // Without a serial filter OpenOCD may open a probe the partial inventory skipped, so the visible
     // attachment cannot authorize writes.
     result.selectionIdentity = {
@@ -303,6 +313,7 @@ function windowsHidOnly(device) {
 
 // Only targets already recognized by autoDetect; do not infer architecture from a probe's name.
 function isKnownCortexM(target) {
+    if (/^(?:artery|gigadevice|geehy|wch)\//.test(target)) return targetArch(target) === "arm";
     return /^(?:stm32(?:c[05]|f[012347]|g[04]|h7|l[0145]|u[05]|wba?|wl)x?|geehy\/apm32f[014]x|gd32e23x|nordic\/nrf5[12]|rp2040)\.cfg$/.test(
         target
     );
@@ -312,6 +323,7 @@ module.exports = {
     connectionError,
     normalizeProbeSerial,
     normalizeAdapterSpeed,
+    normalizeCmsisDapQuirk,
     isJlink,
     probeFamily,
     connectionIdentity,
