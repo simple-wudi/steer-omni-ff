@@ -248,13 +248,15 @@ static void ShootRateUpdate(void)
 }
 
 #if REMOTE_CONTROL_USE_SBUS
-/* CH1=右摇杆横向Yaw，CH2=右摇杆纵向Pitch；改方向只改下列符号。 */
+/* CH1=右摇杆横向Yaw，CH2=右摇杆纵向Pitch；改方向只改下列符号。
+ * 字段顺序：yaw_direction, pitch_direction, yaw_rate, pitch_rate, deadband
+ * yaw_direction = -1.0f：摇杆右推时 yaw 目标递减（反转整车 yaw 方向）。 */
 static const struct
 {
     float yaw_direction, pitch_direction;
     float yaw_rate, pitch_rate; // 满杆角速度，度/秒
     int deadband;
-} sbus_gimbal_config = {1.0f, 1.0f, 60.0f, 60.0f, 20};
+} sbus_gimbal_config = {-1.0f, 1.0f, 60.0f, 60.0f, 20};
 static float sbus_gimbal_last_ms;
 
 static float SbusGimbalAxis(int value)

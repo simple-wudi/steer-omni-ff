@@ -18,12 +18,12 @@ static YawLinkFeedback_s yaw_feedback_send;
 
 static PIDInstance yaw_angle_pid, yaw_speed_pid;
 static PID_Init_Config_s yaw_angle_config = {
-    .Kp = 4.0f, .Ki = 0, .Kd = 0,
+    .Kp = 8.0f, .Ki = 0.05, .Kd = 0,
     .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-    .IntegralLimit = 0.1f, .MaxOut = 1.2f,
+    .IntegralLimit = 0.1f, .MaxOut = 2.5f,
 };
 static PID_Init_Config_s yaw_speed_config = {
-    .Kp = 0.5f, .Ki = 0.5f, .Kd = 0,
+    .Kp = 0.35f, .Ki = 0.8f, .Kd = 0,
     .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
     .IntegralLimit = 1.0f, .MaxOut = 1.5f,
 };
