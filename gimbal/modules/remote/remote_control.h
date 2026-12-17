@@ -100,6 +100,7 @@ typedef struct
         uint8_t switch_left;  // 左侧开关
         uint8_t switch_right; // 右侧开关
         uint8_t switch_spin;  // SBUS CH10 / SwD
+        uint8_t pause;        // 图传链路: 急停解除
     } rc;
     struct
     {
@@ -134,5 +135,50 @@ uint8_t RemoteControlIsOnline();
 // Plain global monitor variables; valid after RemoteControlInit().
 extern volatile int16_t rc_right_x, rc_right_y, rc_left_x, rc_left_y, rc_dial;
 extern volatile unsigned int rc_switch_left, rc_switch_right, rc_switch_spin, rc_online;
+
+/* ----------------------- 图传数据帧(带 CRC16)解析 -----------------------
+ * VT13/VT03 图传链路 21 字节数据帧, 与 SBUS(25 字节) 是两套独立协议,
+ * 解析结果复用 RC_ctrl_t, 下游 robot_cmd 无需改动。
+ * 字段映射:
+ *   帧头 0xA9 0x53; 通道 ch0=右水平 ch1=右竖直 ch2=左竖直 ch3=左水平
+ *   mode_sw: 0=键鼠(上) 1=视觉(中) 2=遥控(下) → switch_left
+ *   fn_1=底盘跟随云台(上) fn_2=云台脱离(中) trigger=小陀螺(下) → switch_right
+ *   wheel=拨轮(同 DT7); pause=急停解除(上升沿)
+ */
+#define REMOTE_DATA_FRAME_SIZE 21u
+#define REMOTE_DATA_SOF_1 0xA9u
+#define REMOTE_DATA_SOF_2 0x53u
+
+typedef struct __packed
+{
+    uint8_t sof_1;         // 帧头1
+    uint8_t sof_2;         // 帧头2
+    uint64_t ch_0 : 11;    // 右水平
+    uint64_t ch_1 : 11;    // 右竖直
+    uint64_t ch_2 : 11;    // 左竖直
+    uint64_t ch_3 : 11;    // 左水平
+    uint64_t mode_sw : 2;  // 0键鼠 1视觉 2遥控
+    uint64_t pause : 1;    // 急停解除
+    uint64_t fn_1 : 1;     // 底盘跟随云台
+    uint64_t fn_2 : 1;     // 云台脱离
+    uint64_t wheel : 11;   // 拨轮
+    uint64_t trigger : 1;  // 小陀螺
+    int16_t mouse_x;       // 鼠标X
+    int16_t mouse_y;       // 鼠标Y
+    int16_t mouse_z;       // 滚轮
+    uint8_t mouse_left : 2;    // 左键
+    uint8_t mouse_right : 2;   // 右键
+    uint8_t mouse_middle : 2;  // 中键
+    uint16_t key;          // 键盘按键位图
+    uint16_t crc16;        // CRC16 校验
+} RemoteDataFrame_t;
+
+_Static_assert(sizeof(RemoteDataFrame_t) == REMOTE_DATA_FRAME_SIZE,
+               "RemoteDataFrame_t must be packed to 21 bytes");
+
+uint16_t RemoteDataCRC16(const uint8_t *p_msg, uint16_t len, uint16_t init);
+uint8_t RemoteDataVerifyCRC16(const uint8_t *p_msg, uint16_t len);
+uint8_t RemoteDataParse(const uint8_t *frame, RC_ctrl_t *out);
+RC_ctrl_t *RemoteDataInit(UART_HandleTypeDef *remote_data_usart_handle);
 
 #endif

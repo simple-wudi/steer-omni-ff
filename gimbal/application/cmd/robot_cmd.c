@@ -30,7 +30,7 @@ static uint8_t yaw_test_last_key_count;
 #include "bsp_log.h"
 
 /* 云台 C 板正方向与底盘车头对齐时的 DM4310 单圈读数。 */
-#define GIMBAL_C_BOARD_FORWARD_ZERO_DEG (155.45f)
+#define GIMBAL_C_BOARD_FORWARD_ZERO_DEG (45.123646f)
 
 // 私有宏,自动将编码器转换成角度值
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
@@ -152,7 +152,11 @@ void RobotCMDInit()
     //     },
     // };
     //bmi088_test = BMI088Register(&bmi088_config);
+#if REMOTE_SRC_VIDEO_LINK
+   rc_data = RemoteDataInit(&huart6);      // 图传链路 VT13/VT03 数据帧 (板上 UART1 座 = 芯片 USART6, 921600 8N1)
+#else
    rc_data = RemoteControlInit(&huart3);   // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
+#endif
     vision_recv_data = VisionInit(&huart1); // 视觉通信串口
 
     fold_cmd_pub = PubRegister("fold_cmd", sizeof(Fold_Ctrl_Cmd_s));
@@ -296,6 +300,24 @@ static void SbusGimbalControl(void)
 static void RemoteControlSet()
 {
     ShootRateUpdate(); // [调试] 先更新射频档位
+#if REMOTE_SRC_VIDEO_LINK
+    /* 图传链路: switch_right 由 fn_1(跟随)/fn_2(脱离)/trigger(小陀螺) 锁存 */
+    if (switch_is_down(rc_data[TEMP].rc.switch_right)) // trigger: 小陀螺
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    }
+    else if (switch_is_mid(rc_data[TEMP].rc.switch_right)) // fn_2: 底盘云台分离
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
+    }
+    else // fn_1: 底盘跟随云台
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    }
+#else
     // SwB 下档零力。SBUS 模式下，SwD 下档开启底盘自旋。
     if (switch_is_down(rc_data[TEMP].rc.switch_right))
     {
@@ -313,6 +335,7 @@ static void RemoteControlSet()
         chassis_cmd_send.chassis_mode = spin ? CHASSIS_ROTATE : CHASSIS_NO_FOLLOW;
         gimbal_cmd_send.gimbal_mode = gyro_mode ? GIMBAL_GYRO_MODE : GIMBAL_FREE_MODE;
     }
+#endif
 
     // 云台参数,确定云台控制数据
     if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 左侧开关状态为[中],视觉模式
@@ -389,7 +412,14 @@ static void MouseKeySet()
         chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
         gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
     }
-    gimbal_cmd_send.yaw += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
+#if REMOTE_SRC_VIDEO_LINK
+    else if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 图传: fn_1 按下 → 底盘跟随云台
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    }
+#endif
+    gimbal_cmd_send.yaw -= (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测(鼠标左右已反向)
     gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
 
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_Z] % 3) // Z键设置弹速
@@ -470,10 +500,11 @@ static void MouseKeySet()
     if (rc_data[TEMP].key[KEY_PRESS].shift)
         keyboard_speed *= KEYBOARD_SHIFT_SPEED_SCALE;
 
-    chassis_cmd_send.vx = rc_data[TEMP].key[KEY_PRESS].d * keyboard_speed -
-                          rc_data[TEMP].key[KEY_PRESS].a * keyboard_speed;
-    chassis_cmd_send.vy = rc_data[TEMP].key[KEY_PRESS].w * keyboard_speed -
-                          rc_data[TEMP].key[KEY_PRESS].s * keyboard_speed;
+    /* W=前, S=后, A=左, D=右 (标定后实测: +vx=左, -vy=前) */
+    chassis_cmd_send.vx = rc_data[TEMP].key[KEY_PRESS].a * keyboard_speed -
+                          rc_data[TEMP].key[KEY_PRESS].d * keyboard_speed;
+    chassis_cmd_send.vy = rc_data[TEMP].key[KEY_PRESS].s * keyboard_speed -
+                          rc_data[TEMP].key[KEY_PRESS].w * keyboard_speed;
 
     if (key_count != keyboard_shoot_last_key_count)
         keyboard_shoot_allowed = !keyboard_shoot_allowed;
@@ -514,6 +545,32 @@ static void MouseKeySet()
  */
 static void EmergencyHandler()
 {
+#if REMOTE_SRC_VIDEO_LINK
+    /* 图传链路: 拨轮打满/离线 → 急停; pause 键上升沿解除急停(只急停态生效) */
+    static uint8_t pause_last = 0;
+    if (!RemoteControlIsOnline() || rc_data[TEMP].rc.dial > 300)
+        robot_state = ROBOT_STOP;
+    if (rc_data[TEMP].rc.pause && !pause_last && robot_state == ROBOT_STOP)
+    {
+        robot_state = ROBOT_READY;
+        LOGINFO("[CMD] reinstate, robot ready");
+    }
+    pause_last = rc_data[TEMP].rc.pause;
+    if (robot_state == ROBOT_STOP)
+    {
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        shoot_cmd_send.shoot_mode = SHOOT_OFF;
+        shoot_cmd_send.friction_mode = FRICTION_OFF;
+        shoot_cmd_send.load_mode = LOAD_STOP;
+    }
+    else
+    {
+        shoot_cmd_send.shoot_mode = SHOOT_ON;
+    }
+    return;
+#endif
+
 #if REMOTE_CONTROL_USE_SBUS
     /* CH8 上档复位急停，拨轮急停优先于复位。 */
     if (!RemoteControlIsOnline() || rc_data[TEMP].rc.dial > 300)
@@ -622,7 +679,7 @@ void RobotCMDTask()
                            (uint32_t)DWT_GetTimeline_us());
 #endif
     // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
-#if REMOTE_CONTROL_USE_SBUS
+#if REMOTE_CONTROL_USE_SBUS && !REMOTE_SRC_VIDEO_LINK
     /* CH5 已用于折叠，不再拿它切换键鼠模式。 */
     RemoteControlSet();
 #else
@@ -630,6 +687,16 @@ void RobotCMDTask()
         RemoteControlSet();
     else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
         MouseKeySet();
+#if REMOTE_SRC_VIDEO_LINK
+    else
+    {
+        /* mode_sw=N(1): 视觉模式暂未接入, 云台保持自稳, 底盘不跟随且停止平移 */
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        chassis_cmd_send.vx = 0.0f;
+        chassis_cmd_send.vy = 0.0f;
+    }
+#endif
 #endif
 
 #if YAW_STEP_TEST_ENABLE
@@ -667,7 +734,24 @@ void RobotCMDTask()
     /* SBUS CH5：上档折叠，中档三轴停止并失能，下档展开。 */
     fold_cmd_send.request = 0;
     fold_cmd_send.enabled = 0;
-#if REMOTE_CONTROL_USE_SBUS
+#if REMOTE_SRC_VIDEO_LINK
+    /* 图传链路: 左开关已让位给模式选择, 折叠改用键盘 B=收起 / X=展开; 默认展开(瞄准) */
+    if (RemoteControlIsOnline() && robot_state == ROBOT_READY &&
+        gimbal_cmd_send.gimbal_mode != GIMBAL_ZERO_FORCE)
+    {
+        static uint16_t fold_last_b = 0;
+        static uint16_t fold_last_x = 0;
+        static uint8_t fold_stowed = 0;
+        const uint16_t kb = rc_data[TEMP].key_count[KEY_PRESS][Key_B];
+        const uint16_t kx = rc_data[TEMP].key_count[KEY_PRESS][Key_X];
+        if (kb != fold_last_b) fold_stowed = 1;
+        if (kx != fold_last_x) fold_stowed = 0;
+        fold_last_b = kb;
+        fold_last_x = kx;
+        fold_cmd_send.request = fold_stowed ? 2 : 1;
+        fold_cmd_send.enabled = 1;
+    }
+#elif REMOTE_CONTROL_USE_SBUS
     if (RemoteControlIsOnline() && robot_state == ROBOT_READY &&
         gimbal_cmd_send.gimbal_mode != GIMBAL_ZERO_FORCE)
     {

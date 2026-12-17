@@ -40,6 +40,15 @@ static uint8_t rc_init_flag = 0; // 遥控器初始化标志位
 static USARTInstance *rc_usart_instance;
 static DaemonInstance *rc_daemon_instance;
 
+/* 图传链路(VT13/VT03)数据帧实例, 独立于 SBUS, 单例 */
+static USARTInstance *remote_data_usart_instance;
+static DaemonInstance *remote_data_daemon_instance;
+static uint8_t remote_data_init_flag = 0;
+static uint8_t remote_data_last_fn_1 = 0;
+static uint8_t remote_data_last_fn_2 = 0;
+static uint8_t remote_data_last_trigger = 0;
+static uint8_t remote_data_right_switch = RC_SW_MID;
+
 /**
  * @brief 矫正遥控器摇杆的值,超过660或者小于-660的值都认为是无效值,置0
  *
@@ -213,5 +222,197 @@ uint8_t RemoteControlIsOnline()
 {
     if (rc_init_flag)
         return rc_received && DaemonIsOnline(rc_daemon_instance);
+    if (remote_data_init_flag)
+        return DaemonIsOnline(remote_data_daemon_instance);
     return 0;
+}
+
+/* ================== 图传链路(VT13/VT03)数据帧解析 ==================
+ * 21 字节帧: 帧头 0xA9 0x53 + 位域 + CRC16-CCITT (poly 0x1021, LSB-first 0x8408, init 0xFFFF)。
+ * 与 SBUS 是两套独立协议, 解析结果复用 RC_ctrl_t。
+ */
+static uint8_t remote_data_crc_tab_init = 0;
+static uint16_t remote_data_crc_tab[256];
+
+static void RemoteDataInitCRCTab(void)
+{
+    uint16_t i, j, crc;
+    for (i = 0; i < 256; ++i)
+    {
+        crc = i;
+        for (j = 0; j < 8; ++j)
+        {
+            if (crc & 0x0001)
+                crc = (crc >> 1) ^ 0x8408;
+            else
+                crc >>= 1;
+        }
+        remote_data_crc_tab[i] = crc;
+    }
+    remote_data_crc_tab_init = 1;
+}
+
+uint16_t RemoteDataCRC16(const uint8_t *p_msg, uint16_t len, uint16_t init)
+{
+    uint16_t crc = init;
+    if (!remote_data_crc_tab_init)
+        RemoteDataInitCRCTab();
+    if (p_msg == NULL)
+        return 0xFFFF;
+    while (len--)
+        crc = (uint16_t)(crc >> 8) ^ remote_data_crc_tab[(crc ^ (uint16_t)*p_msg++) & 0x00FF];
+    return crc;
+}
+
+uint8_t RemoteDataVerifyCRC16(const uint8_t *p_msg, uint16_t len)
+{
+    uint16_t expected;
+    if (p_msg == NULL || len <= 2)
+        return 0;
+    expected = RemoteDataCRC16(p_msg, len - 2, 0xFFFF);
+    return (uint8_t)(expected & 0xFF) == p_msg[len - 2] &&
+           (uint8_t)((expected >> 8) & 0xFF) == p_msg[len - 1];
+}
+
+/* 按键上升沿计数 + 保存上一次数据(图传帧用) */
+static void RemoteKeyProcess(void)
+{
+    uint16_t key_now = rc_ctrl[TEMP].key[KEY_PRESS].keys,
+        key_last = rc_ctrl[LAST].key[KEY_PRESS].keys,
+        key_with_ctrl = rc_ctrl[TEMP].key[KEY_PRESS_WITH_CTRL].keys,
+        key_with_shift = rc_ctrl[TEMP].key[KEY_PRESS_WITH_SHIFT].keys,
+        key_last_with_ctrl = rc_ctrl[LAST].key[KEY_PRESS_WITH_CTRL].keys,
+        key_last_with_shift = rc_ctrl[LAST].key[KEY_PRESS_WITH_SHIFT].keys;
+
+    for (uint16_t i = 0, j = 0x1; i < 16; j <<= 1, i++)
+    {
+        if (i == 4 || i == 5) // 4,5位为ctrl和shift,直接跳过
+            continue;
+        if ((key_now & j) && !(key_last & j) && !(key_with_ctrl & j) && !(key_with_shift & j))
+            rc_ctrl[TEMP].key_count[KEY_PRESS][i]++;
+        if ((key_with_ctrl & j) && !(key_last_with_ctrl & j))
+            rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_CTRL][i]++;
+        if ((key_with_shift & j) && !(key_last_with_shift & j))
+            rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_SHIFT][i]++;
+    }
+
+    memcpy(&rc_ctrl[LAST], &rc_ctrl[TEMP], sizeof(RC_ctrl_t));
+}
+
+uint8_t RemoteDataParse(const uint8_t *frame, RC_ctrl_t *out)
+{
+    RemoteDataFrame_t f;
+    int32_t val;
+
+    if (frame == NULL || out == NULL)
+        return 0;
+
+    memcpy(&f, frame, sizeof(f));
+
+    if (f.sof_1 != REMOTE_DATA_SOF_1 || f.sof_2 != REMOTE_DATA_SOF_2)
+        return 0;
+
+    if (!RemoteDataVerifyCRC16(frame, REMOTE_DATA_FRAME_SIZE))
+        return 0;
+
+    /* 摇杆/拨轮: 11bit, 减偏移 1024, 超 ±660 置 0 */
+    val = (int32_t)f.ch_0 - RC_CH_VALUE_OFFSET;
+    out->rc.rocker_r_ = (abs(val) > 660) ? 0 : (int16_t)val;
+    val = (int32_t)f.ch_1 - RC_CH_VALUE_OFFSET;
+    out->rc.rocker_r1 = (abs(val) > 660) ? 0 : (int16_t)val;
+    val = (int32_t)f.ch_2 - RC_CH_VALUE_OFFSET;
+    out->rc.rocker_l1 = (abs(val) > 660) ? 0 : (int16_t)val;
+    val = (int32_t)f.ch_3 - RC_CH_VALUE_OFFSET;
+    out->rc.rocker_l_ = (abs(val) > 660) ? 0 : (int16_t)val;
+    out->rc.dial = (int16_t)((int32_t)f.wheel - RC_CH_VALUE_OFFSET);
+
+    switch (f.mode_sw)
+    {
+    case 0:
+        out->rc.switch_left = RC_SW_UP;
+        break;
+    case 1:
+        out->rc.switch_left = RC_SW_MID;
+        break;
+    case 2:
+        out->rc.switch_left = RC_SW_DOWN;
+        break;
+    default:
+        out->rc.switch_left = RC_SW_UP; // 异常档位, 回退键鼠
+        break;
+    }
+
+    if (f.fn_1 && !remote_data_last_fn_1)
+        remote_data_right_switch = RC_SW_UP;
+    else if (f.fn_2 && !remote_data_last_fn_2)
+        remote_data_right_switch = RC_SW_MID;
+    else if (f.trigger && !remote_data_last_trigger)
+        remote_data_right_switch = RC_SW_DOWN;
+    remote_data_last_fn_1 = f.fn_1;
+    remote_data_last_fn_2 = f.fn_2;
+    remote_data_last_trigger = f.trigger;
+    out->rc.switch_right = remote_data_right_switch;
+
+    out->rc.pause = (uint8_t)f.pause;
+
+    out->mouse.x = f.mouse_x;
+    out->mouse.y = f.mouse_y;
+    out->mouse.press_l = (uint8_t)f.mouse_left;
+    out->mouse.press_r = (uint8_t)f.mouse_right;
+
+    out->key[KEY_PRESS].keys = f.key;
+    if (out->key[KEY_PRESS].ctrl)
+        out->key[KEY_PRESS_WITH_CTRL] = out->key[KEY_PRESS];
+    else
+        memset(&out->key[KEY_PRESS_WITH_CTRL], 0, sizeof(Key_t));
+    if (out->key[KEY_PRESS].shift)
+        out->key[KEY_PRESS_WITH_SHIFT] = out->key[KEY_PRESS];
+    else
+        memset(&out->key[KEY_PRESS_WITH_SHIFT], 0, sizeof(Key_t));
+
+    /* SBUS 分支用小陀螺判断 switch_spin, VT 帧没有该位, 用右开关下档(trigger)映射 */
+    out->rc.switch_spin = out->rc.switch_right;
+
+    return 1;
+}
+
+static void RemoteDataRxCallback(void)
+{
+    if (RemoteDataParse(remote_data_usart_instance->recv_buff, &rc_ctrl[TEMP]))
+    {
+        RemoteKeyProcess();
+        RemoteControlUpdateMonitor(1);
+        DaemonReload(remote_data_daemon_instance);
+    }
+}
+
+static void RemoteDataLostCallback(void *id)
+{
+    RemoteControlUpdateMonitor(0);
+    memset(rc_ctrl, 0, sizeof(rc_ctrl));
+    remote_data_last_fn_1 = 0;
+    remote_data_last_fn_2 = 0;
+    remote_data_last_trigger = 0;
+    remote_data_right_switch = RC_SW_MID;
+    USARTServiceInit(remote_data_usart_instance);
+    LOGWARNING("[rc] remote data(video link) lost");
+}
+
+RC_ctrl_t *RemoteDataInit(UART_HandleTypeDef *remote_data_usart_handle)
+{
+    USART_Init_Config_s conf = {0};
+    conf.module_callback = RemoteDataRxCallback;
+    conf.usart_handle = remote_data_usart_handle;
+    conf.recv_buff_size = REMOTE_DATA_FRAME_SIZE;
+    remote_data_usart_instance = USARTRegister(&conf);
+
+    Daemon_Init_Config_s daemon_conf = {
+        .reload_count = 10, // 100ms未收到数据视为离线
+        .callback = RemoteDataLostCallback,
+        .owner_id = NULL,
+    };
+    remote_data_daemon_instance = DaemonRegister(&daemon_conf);
+
+    remote_data_init_flag = 1;
+    return rc_ctrl;
 }
